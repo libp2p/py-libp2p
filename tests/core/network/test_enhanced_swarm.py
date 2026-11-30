@@ -1,12 +1,13 @@
 import time
 from typing import cast
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from multiaddr import Multiaddr
 import trio
 
-from libp2p.abc import ConnectionType, INetConn, INetStream
+from libp2p import new_host
+from libp2p.abc import ConnectionType, IMuxedConn, INetConn, INetStream
 from libp2p.network.exceptions import SwarmException
 from libp2p.network.swarm import (
     ConnectionConfig,
@@ -14,6 +15,7 @@ from libp2p.network.swarm import (
     Swarm,
 )
 from libp2p.peer.id import ID
+from tests.utils.factories import raw_conn_factory
 
 
 class MockConnection(INetConn):
@@ -347,25 +349,71 @@ def _swarm_with_unanswered_transport() -> tuple[Swarm, ID]:
 
 
 @pytest.mark.trio
+@pytest.mark.parametrize("responder_dial", [False, True])
+async def test_inbound_upgrade_preserves_muxed_connection_contract(
+    responder_dial, monkeypatch
+):
+    initiator = new_host()
+    responder = new_host()
+    network = cast(Swarm, responder.get_network())
+    addr = Multiaddr("/ip4/127.0.0.1/tcp/0")
+
+    async with (
+        initiator.run([]),
+        responder.run([]),
+        trio.open_nursery() as nursery,
+        raw_conn_factory(nursery) as (outbound, inbound),
+    ):
+        peer_id = initiator.get_id()
+        async with trio.open_nursery() as upgrades:
+            upgrades.start_soon(
+                initiator.upgrade_outbound_connection, outbound, responder.get_id()
+            )
+            if responder_dial:
+                monkeypatch.setattr(
+                    network, "_dial_transport", AsyncMock(return_value=inbound)
+                )
+                registered = await network.dial_addr_as_responder(addr, peer_id)
+                assert registered in network.get_connections(peer_id)
+                muxed_conn = registered.muxed_conn
+            else:
+                muxed_conn = await responder.upgrade_inbound_connection(inbound, addr)
+
+        assert isinstance(muxed_conn, IMuxedConn)
+        assert muxed_conn.peer_id == peer_id
+        [registered] = network.get_connections(peer_id)
+        assert registered.muxed_conn is muxed_conn
+
+
+@pytest.mark.trio
 @pytest.mark.parametrize("responder", [False, True])
-async def test_dial_bounded_by_dial_timeout(autojump_clock, responder):
+@pytest.mark.parametrize(
+    "addr,expected_timeout_attr",
+    [
+        (Multiaddr("/ip4/1.2.3.4/tcp/4001"), "dial_timeout"),
+        (Multiaddr("/ip4/127.0.0.1/tcp/4001"), "dial_timeout_local"),
+    ],
+)
+async def test_dial_bounded_by_dial_timeout(
+    autojump_clock, responder, addr, expected_timeout_attr
+):
     """
-    An unanswered dial fails at ConnectionConfig.dial_timeout instead of
-    waiting on the operating system's connect timeout.
+    An unanswered dial fails at ConnectionConfig.dial_timeout (or
+    dial_timeout_local for private/loopback addresses) instead of waiting on
+    the operating system's connect timeout.
     """
     swarm, peer = _swarm_with_unanswered_transport()
-    addr = Multiaddr("/ip4/127.0.0.1/tcp/4001")
     if responder:
         dial = swarm.dial_addr_as_responder
     else:
         dial = swarm._dial_addr_single_attempt
+
+    expected_timeout = getattr(swarm.connection_config, expected_timeout_attr)
 
     start = trio.current_time()
     with pytest.raises(SwarmException) as excinfo:
         with trio.fail_after(60):
             await dial(addr, peer)
 
-    assert trio.current_time() - start == pytest.approx(
-        swarm.connection_config.dial_timeout
-    )
+    assert trio.current_time() - start == pytest.approx(expected_timeout)
     assert "timed out" in str(excinfo.value.__cause__)

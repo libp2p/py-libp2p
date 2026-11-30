@@ -157,6 +157,70 @@ def is_relay_address(addr: Multiaddr) -> bool:
         return False
 
 
+def _ip_is_routable(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """
+    Return True if ``ip`` (an ipaddress address) is publicly routable.
+
+    Rejects loopback, link-local, unspecified, multicast, reserved and
+    private ranges.  CGNAT (100.64.0.0/10) is treated as routable because
+    it is used by Tailscale/WireGuard networks that peers may legitimately
+    reach (``ipaddress`` only classifies it as private on Python 3.13+).
+    """
+    if ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_multicast:
+        return False
+    if getattr(ip, "is_reserved", False):
+        return False
+    if ip.is_private:
+        if (
+            isinstance(ip, ipaddress.IPv4Address)
+            and (int(ip) & 0xFFC00000) == 0x64400000
+        ):  # 100.64.0.0/10 (CGNAT/Tailscale)
+            return True
+        return False
+    return True
+
+
+def is_routable_address(addr: Multiaddr) -> bool:
+    """
+    Return True if ``addr`` is directly dialable from a public node.
+
+    DNS addresses pass (they resolve to peers that may be dialable).  For
+    IP addresses, only public / globally routable IPs count — loopback
+    (``127.0.0.1``, ``::1``), Docker-internal (``172.x/10.x``), LAN
+    (``192.168.x``) and link-local addresses never match, so a peer whose
+    advertised addrs are self-referential (our own container IP) is
+    rejected instead of causing a wasteful self-dial that fails with "Peer
+    ID mismatch".
+    """
+    try:
+        for part in addr.split():
+            protos = part.protocols()
+            if not protos:
+                continue
+            name = getattr(protos[0], "name", "")
+            if name.startswith("dns"):
+                return True
+            if name not in ("ip4", "ip6"):
+                continue
+            try:
+                ip_str = part.value_for_protocol(name)
+            except Exception:
+                continue
+            if not ip_str:
+                continue
+            try:
+                ip = ipaddress.ip_address(ip_str)
+            except Exception:
+                continue
+            if _ip_is_routable(ip):
+                return True
+    except Exception:  # pragma: no cover - defensive
+        return False
+
+    # No IP/DNS component (e.g. relay-only addrs), or only private IPs.
+    return False
+
+
 def is_public_ipv6_address(addr: Multiaddr) -> bool:
     """
     Return True if the multiaddr contains a public / globally routable IPv6
@@ -168,6 +232,10 @@ def is_public_ipv6_address(addr: Multiaddr) -> bool:
     try:
         for proto, val in addr.items():
             if proto.name == "dns6":
+                # RFC 6761 reserves localhost names for loopback.
+                host = str(val).rstrip(".").lower()
+                if host == "localhost" or host.endswith(".localhost"):
+                    continue
                 return True
             if proto.name == "ip6":
                 if not val:
@@ -178,6 +246,33 @@ def is_public_ipv6_address(addr: Multiaddr) -> bool:
                         return True
                 except ValueError:
                     return True
+    except Exception:
+        return False
+    return False
+
+
+def is_public_or_dns_address(addr: Multiaddr) -> bool:
+    """
+    Return True if the multiaddr contains a publicly routable IP (IPv4 or IPv6)
+    or a DNS name (dns, dns4, dns6, dnsaddr).
+
+    Excludes loopback (127.0.0.0/8, ::1), private ranges (10.0.0.0/8,
+    172.16.0.0/12, 192.168.0.0/16, fc00::/7), link-local (169.254.0.0/16,
+    fe80::/10), and carrier-grade NAT (100.64.0.0/10).
+    """
+    try:
+        for proto, val in addr.items():
+            if proto.name in ("dns", "dns4", "dns6", "dnsaddr"):
+                return True
+            if proto.name in ("ip4", "ip6"):
+                if not val:
+                    continue
+                try:
+                    ip = ipaddress.ip_address(val)
+                    if ip.is_global:
+                        return True
+                except ValueError:
+                    return False
     except Exception:
         return False
     return False
@@ -282,11 +377,26 @@ def get_optimal_binding_address(port: int, protocol: str = "tcp") -> Multiaddr:
         s = str(ma)
         return not ("/ip4/127." in s or "/ip6/::1" in s)
 
+    def is_global_ip6(ma: Multiaddr) -> bool:
+        for proto, val in ma.items():
+            if proto.name == "ip6" and val:
+                try:
+                    return ipaddress.ip_address(val).is_global
+                except ValueError:
+                    pass
+        return False
+
+    # 1. Prefer globally routable IPv6
     for c in candidates:
-        if "/ip6/" in str(c) and is_non_loopback(c):
+        if is_global_ip6(c):
             return c
+    # 2. Prefer routable non-loopback IPv4
     for c in candidates:
         if "/ip4/" in str(c) and is_non_loopback(c):
+            return c
+    # 3. Other non-loopback IPv6 (ULA / link-local)
+    for c in candidates:
+        if "/ip6/" in str(c) and is_non_loopback(c):
             return c
     for c in candidates:
         if "/ip6/::1" in str(c):
@@ -307,5 +417,7 @@ __all__ = [
     "find_free_port",
     "has_public_ipv6",
     "is_public_ipv6_address",
+    "is_public_or_dns_address",
     "is_relay_address",
+    "is_routable_address",
 ]

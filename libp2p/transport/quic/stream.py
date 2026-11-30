@@ -3,33 +3,25 @@ QUIC Stream implementation
 Provides stream interface over QUIC's native multiplexing.
 """
 
+from collections.abc import Awaitable, Callable
 from enum import Enum
 import logging
 import time
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, cast
 
+from aioquic.quic.exceptions import StreamStateError
 import trio
 
 from libp2p.io.exceptions import IOException
 from libp2p.stream_muxer.exceptions import MuxedStreamEOF
 
 from .exceptions import (
-    QUICStreamBackpressureError,
     QUICStreamClosedError,
     QUICStreamError,
     QUICStreamResetError,
     QUICStreamTimeoutError,
 )
-
-try:
-    from aioquic.quic.connection import (
-        QuicConnectionError,
-        StreamFinishedError,
-    )
-except ImportError:
-    QuicConnectionError = None  # type: ignore[assignment,misc]
-    StreamFinishedError = None  # type: ignore[assignment,misc]
 
 if TYPE_CHECKING:
     from libp2p.abc import IMuxedStream
@@ -82,6 +74,7 @@ class StreamTimeline:
         self.closed_at: float | None = None
         self.reset_at: float | None = None
         self.error_code: int | None = None
+        self.last_activity: float = time.time()
 
     def record_open(self) -> None:
         self.opened_at = time.time()
@@ -89,6 +82,7 @@ class StreamTimeline:
     def record_first_data(self) -> None:
         if self.first_data_at is None:
             self.first_data_at = time.time()
+        self.last_activity = time.time()
 
     def record_close(self) -> None:
         self.closed_at = time.time()
@@ -96,6 +90,10 @@ class StreamTimeline:
     def record_reset(self, error_code: int) -> None:
         self.reset_at = time.time()
         self.error_code = error_code
+
+    def touch(self) -> None:
+        """Update last_activity timestamp."""
+        self.last_activity = time.time()
 
 
 class QUICStream(IMuxedStream):
@@ -153,7 +151,9 @@ class QUICStream(IMuxedStream):
         # Close/reset state
         self._write_closed = False
         self._read_closed = False
+        self._cleaned_up = False
         self._close_event = trio.Event()
+        self._close_callback: Callable[[], Awaitable[None]] | None = None
         self._reset_error_code: int | None = None
 
         # Lifecycle tracking
@@ -328,7 +328,6 @@ class QUICStream(IMuxedStream):
             QUICStreamClosedError: Stream is closed for writing
             QUICStreamResetError: Stream was reset while waiting to write
             QUICStreamTimeoutError: No send capacity within ``WRITE_TIMEOUT``
-            QUICStreamBackpressureError: Flow control window exhausted
 
         """
         if not data:
@@ -382,42 +381,18 @@ class QUICStream(IMuxedStream):
             # Raised by _wait_for_send_capacity(): the stream state already
             # reflects what happened, do not additionally reset the stream.
             raise
-        except ValueError as e:
-            if "unknown peer-initiated stream" in str(e):
-                raise QUICStreamClosedError(
-                    f"Stream {self.stream_id} was already closed in QUIC layer"
-                ) from e
-            logger.error(f"Error writing to stream {self.stream_id}: {e}")
-            await self._handle_stream_error(e)
-            raise
-        except AssertionError as e:
-            # aioquic asserts on "cannot call write() after FIN" / "after reset()".
-            # Our write side is already closed; surface that as a closed-stream
-            # error instead of resetting the stream (which would also kill the
-            # peer's still-open read side).
-            msg = str(e)
-            if "after FIN" in msg or "after reset" in msg:
-                self._write_closed = True
-                logger.debug(
-                    f"Write on stream {self.stream_id} after local FIN/reset: {e}"
-                )
-                raise QUICStreamClosedError(
-                    f"Stream {self.stream_id} write side is closed"
-                ) from e
-            logger.error(f"Error writing to stream {self.stream_id}: {e}")
-            await self._handle_stream_error(e)
-            raise
+        except StreamStateError as e:
+            # aioquic refuses data once our sending part has ended (FIN, reset or
+            # the peer's STOP_SENDING) or the stream is gone. Surface that as a
+            # closed-stream error instead of resetting the stream, which would
+            # also kill the peer's still-open read side.
+            self._write_closed = True
+            logger.debug(f"Write on stream {self.stream_id} after it ended: {e}")
+            raise QUICStreamClosedError(
+                f"Stream {self.stream_id} write side is closed"
+            ) from e
         except Exception as e:
             logger.error(f"Error writing to stream {self.stream_id}: {e}")
-            # Convert QUIC-specific errors using isinstance checks
-            if QuicConnectionError is not None and isinstance(e, QuicConnectionError):
-                error_code = getattr(e, "error_code", None)
-                # QUIC flow control error code is 0x03
-                if error_code == 0x03:
-                    raise QUICStreamBackpressureError(
-                        f"Flow control limit reached: {e}",
-                        error_code=error_code,
-                    )
             await self._handle_stream_error(e)
             raise
 
@@ -429,7 +404,11 @@ class QUICStream(IMuxedStream):
         are closed and resources are cleaned up.
         """
         async with self._state_lock:
-            if self._state in (StreamState.CLOSED, StreamState.RESET):
+            if self._cleaned_up and self._state in (
+                StreamState.CLOSED,
+                StreamState.RESET,
+            ):
+                self._receive_buffer.clear()
                 return
 
             logger.debug(f"Closing stream {self.stream_id}")
@@ -456,14 +435,19 @@ class QUICStream(IMuxedStream):
             return
 
         try:
-            # Send FIN to close write side
-            self._connection._quic.send_stream_data(
-                self._stream_id, b"", end_stream=True
-            )
-            self._connection._signal_activity()
-            await self._connection._transmit()
+            quic = self._connection._quic
+            if quic.can_send_stream_data(self._stream_id):
+                # Send FIN to close write side
+                quic.send_stream_data(self._stream_id, b"", end_stream=True)
+                self._connection._signal_activity()
+                await self._connection._transmit()
+            else:
+                # Our sending part already ended: FIN, reset or the peer's
+                # STOP_SENDING.
+                logger.debug(f"Stream {self.stream_id} write side already ended")
 
             self._write_closed = True
+            self._timeline.touch()
 
             async with self._state_lock:
                 if self._read_closed:
@@ -472,31 +456,9 @@ class QUICStream(IMuxedStream):
                     self._state = StreamState.WRITE_CLOSED
 
             logger.debug(f"Stream {self.stream_id} write side closed")
+            await self._finish_graceful_close()
 
         except Exception as e:
-            # Classify the exception using isinstance instead of string matching.
-            # AssertionError: aioquic raises this for "after FIN" / "after reset".
-            # ValueError: aioquic raises this for unknown peer-initiated streams.
-            # StreamFinishedError: explicit stream-finished signal.
-            is_expected_shutdown = (
-                isinstance(e, AssertionError)
-                or (
-                    StreamFinishedError is not None
-                    and isinstance(e, StreamFinishedError)
-                )
-                or (isinstance(e, ValueError) and "peer-initiated" in str(e))
-            )
-            if is_expected_shutdown:
-                self._write_closed = True
-                async with self._state_lock:
-                    if self._read_closed:
-                        self._state = StreamState.CLOSED
-                    else:
-                        self._state = StreamState.WRITE_CLOSED
-                logger.debug(
-                    f"Ignoring close_write error on stream {self.stream_id}: {e}"
-                )
-                return
             logger.error(f"Error closing write side of stream {self.stream_id}: {e}")
 
     async def close_read(self) -> None:
@@ -505,7 +467,15 @@ class QUICStream(IMuxedStream):
             return
 
         try:
+            if self._connection and getattr(self._connection, "_quic", None):
+                try:
+                    self._connection._quic.stop_stream(self._stream_id, 0)
+                    await self._connection._transmit()
+                except ValueError:
+                    # aioquic may already have discarded a finished stream.
+                    logger.debug("Receive side already gone for %s", self.stream_id)
             self._read_closed = True
+            self._timeline.touch()
 
             async with self._state_lock:
                 if self._write_closed:
@@ -517,6 +487,7 @@ class QUICStream(IMuxedStream):
             self._receive_event.set()
 
             logger.debug(f"Stream {self.stream_id} read side closed")
+            await self._finish_graceful_close()
 
         except Exception as e:
             logger.error(f"Error closing read side of stream {self.stream_id}: {e}")
@@ -542,21 +513,28 @@ class QUICStream(IMuxedStream):
 
         try:
             # Send QUIC reset frame
-            self._connection._quic.reset_stream(self._stream_id, error_code)
-            await self._connection._transmit()
+            if self._connection and getattr(self._connection, "_quic", None):
+                self._connection._quic.reset_stream(self._stream_id, error_code)
+                try:
+                    self._connection._quic.stop_stream(self._stream_id, error_code)
+                except ValueError:
+                    logger.debug("Receive side already gone for %s", self.stream_id)
+                await self._connection._transmit()
 
+        except StreamStateError as e:
+            # The peer has not opened the stream, expected during shutdown races.
+            logger.debug(f"Ignoring reset error on stream {self.stream_id}: {e}")
         except Exception as e:
-            # ValueError for unknown peer-initiated streams is expected
-            # during shutdown races; downgrade to debug.
-            if isinstance(e, ValueError) and "peer-initiated" in str(e):
-                logger.debug(f"Ignoring reset error on stream {self.stream_id}: {e}")
-            else:
-                logger.error(f"Error sending reset for stream {self.stream_id}: {e}")
+            logger.error(f"Error sending reset for stream {self.stream_id}: {e}")
         finally:
             # Always cleanup resources
-            await self._cleanup_resources()
-            self._timeline.record_reset(error_code)
-            self._close_event.set()
+            with trio.CancelScope() as cleanup_scope:
+                cleanup_scope.shield = True
+                await self._cleanup_resources()
+                self._timeline.record_reset(error_code)
+                self._close_event.set()
+                self._receive_event.set()
+                self._backpressure_event.set()
 
     def is_closed(self) -> bool:
         """Check if stream is completely closed."""
@@ -659,6 +637,7 @@ class QUICStream(IMuxedStream):
             self._receive_event.set()
 
             logger.debug(f"Stream {self.stream_id} received FIN")
+            await self._finish_graceful_close()
 
     async def handle_stop_sending(self, error_code: int) -> None:
         """
@@ -680,24 +659,37 @@ class QUICStream(IMuxedStream):
         # Wake up any pending write operations
         self._backpressure_event.set()
 
+        terminal = False
         async with self._state_lock:
             if self.direction == StreamDirection.OUTBOUND:
                 self._state = StreamState.CLOSED
+                terminal = True
             elif self._read_closed:
                 self._state = StreamState.CLOSED
+                terminal = True
             else:
                 # Only write side closed - add WRITE_CLOSED state if needed
                 self._state = StreamState.WRITE_CLOSED
 
         # Send RESET_STREAM in response (QUIC protocol requirement)
         try:
-            self._connection._quic.reset_stream(int(self.stream_id), error_code)
-            await self._connection._transmit()
-            logger.debug(f"Sent RESET_STREAM for stream {self.stream_id}")
+            if self._connection and getattr(self._connection, "_quic", None):
+                self._connection._quic.reset_stream(int(self.stream_id), error_code)
+                await self._connection._transmit()
+                logger.debug(f"Sent RESET_STREAM for stream {self.stream_id}")
         except Exception as e:
             logger.warning(
                 f"Could not send RESET_STREAM for stream {self.stream_id}: {e}"
             )
+        finally:
+            # The state transition above is already committed, so terminal
+            # streams must still record their close and release resources if
+            # this task is cancelled while transmitting. Otherwise the wrapper
+            # is neither open nor closed, and retrying close() does nothing.
+            if terminal:
+                with trio.CancelScope() as cleanup_scope:
+                    cleanup_scope.shield = True
+                    await self._finish_graceful_close()
 
     async def handle_reset(self, error_code: int) -> None:
         """
@@ -859,14 +851,49 @@ class QUICStream(IMuxedStream):
                     f"Failed to release memory for stream {self.stream_id}: {e}"
                 )
 
-    async def _cleanup_resources(self) -> None:
+    async def set_close_callback(self, callback: Callable[[], Awaitable[None]]) -> None:
+        """
+        Bridge transport termination to its outer network-stream owner.
+
+        Registration may race with a remote reset while opened-stream listeners
+        run. Deliver that termination immediately if it already happened.
+        """
+        self._close_callback = callback
+        if self.is_closed():
+            await self._notify_closed()
+
+    async def _notify_closed(self) -> None:
+        callback, self._close_callback = self._close_callback, None
+        if callback is not None:
+            with trio.move_on_after(5) as scope:
+                scope.shield = True
+                await callback()
+
+    async def _finish_graceful_close(self) -> None:
+        if self.is_closed():
+            self._timeline.record_close()
+            # FIN completes transport ownership, but queued reply bytes must
+            # remain readable after the local write side has been half-closed.
+            await self._cleanup_resources(discard_buffer=False)
+            self._close_event.set()
+
+    async def _cleanup_resources(self, discard_buffer: bool = True) -> None:
         """Clean up stream resources."""
+        # Clear the receive buffer to release C-level memory immediately.
+        # The old comment ("allow application to drain") kept the buffer
+        # alive until GC collected the QUICStream, but reference cycles
+        # between QUICStream → QUICConnection → aioquic prevent timely
+        # collection, causing indefinite RSS growth.
+        if discard_buffer:
+            self._receive_buffer.clear()
+
+        if self._cleaned_up:
+            return
+        self._cleaned_up = True
+
         # Release all reserved memory
         if self._memory_reserved > 0:
             self._release_memory(self._memory_reserved)
-
-        # Do not clear receive buffer here. Allow application to drain it
-        # before surfacing EOF/reset.
 
         # Release resource scope if present
         if self._resource_scope:
@@ -883,6 +910,7 @@ class QUICStream(IMuxedStream):
 
         # Remove from connection's stream registry
         self._connection._remove_stream(self._stream_id)
+        await self._notify_closed()
 
         logger.debug(f"Stream {self.stream_id} resources cleaned up")
 

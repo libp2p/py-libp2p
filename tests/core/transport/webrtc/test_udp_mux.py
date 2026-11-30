@@ -599,28 +599,56 @@ class TestAttachMuxedConnection:
 
 
 # ---------------------------------------------------------------------------
-# make_connection_ice_lite
+# controlled muxed connection (no local Lite helper; #1626)
 # ---------------------------------------------------------------------------
 
 
-class TestIceLite:
-    def test_lite_agent_stays_controlled(self) -> None:
-        asyncio.run(self._stays_controlled())
+class TestControlledMuxConnection:
+    def test_muxed_connection_is_controlled(self) -> None:
+        asyncio.run(self._is_controlled())
 
-    async def _stays_controlled(self) -> None:
+    async def _is_controlled(self) -> None:
         mux, _ = await UdpMux.create("127.0.0.1", 0)
         try:
             conn = mux.add_ice_connection(
-                "liteufr1",
-                "litepassword1234567890ab",
+                "ctrlufr1",
+                "ctrlpassword1234567890ab",
                 host="127.0.0.1",
-                ice_lite=True,
             )
             assert conn.ice_controlling is False
-            # RFC 8445 §6.1.1: a Lite agent is always controlled and never
-            # switches, even if a peer sends an ICE-CONTROLLED attribute (which
-            # aioice's request_received would otherwise honour).
-            conn.switch_role(ice_controlling=True)
-            assert conn.ice_controlling is False
+            assert len(conn._protocols) == 1
         finally:
             await mux.close()
+
+
+# ---------------------------------------------------------------------------
+# aioice private-API compatibility (UdpMux pin / #1602)
+# ---------------------------------------------------------------------------
+
+
+class TestAioiceMuxCompatibility:
+    """Fail loudly if aioice renames slots UdpMux injects into."""
+
+    _REQUIRED_CONNECTION_ATTRS = (
+        "_protocols",
+        "_local_candidates",
+        "_local_candidates_start",
+        "_local_candidates_end",
+    )
+
+    def test_connection_exposes_mux_injection_slots(self) -> None:
+        import aioice.ice as ice
+
+        conn = ice.Connection(ice_controlling=False)
+        missing = [a for a in self._REQUIRED_CONNECTION_ATTRS if not hasattr(conn, a)]
+        assert not missing, (
+            "aioice.Connection missing private attrs required by UdpMux "
+            f"{missing!r}; re-validate _udp_mux.py against this aioice version "
+            "(pinned aioice>=0.10.2,<0.11; upstream: aiortc/aioice#158)"
+        )
+
+    def test_stun_protocol_is_importable(self) -> None:
+        import aioice.ice as ice
+
+        assert hasattr(ice, "StunProtocol")
+        assert callable(ice.StunProtocol)

@@ -2,12 +2,15 @@ import logging
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
+from aioquic.quic.events import HandshakeCompleted
+from aioquic.tls import CipherSuite
 from multiaddr.multiaddr import Multiaddr
 import trio
 
 from libp2p.crypto.ed25519 import (
     create_new_key_pair,
 )
+from libp2p.crypto.secp256k1 import create_new_key_pair as create_secp256k1_key_pair
 from libp2p.peer.id import ID
 from libp2p.transport.quic.connection import QUICConnection
 from libp2p.transport.quic.exceptions import (
@@ -361,21 +364,25 @@ class TestQUICListenerRaceConditions:
         return listener_obj
 
     @pytest.fixture
-    def mock_quic_connection(self, private_key):
-        """Create mock aioquic QuicConnection with TLS handshake state."""
+    def mock_quic_connection(self, listener, private_key):
+        """Create mock aioquic QuicConnection whose handshake the listener saw."""
         peer_id = ID.from_pubkey(private_key.get_public_key())
         manager = QUICTLSConfigManager(libp2p_private_key=private_key, peer_id=peer_id)
 
         mock = Mock()
         mock.configuration = Mock()
         mock.configuration.is_client = False
-        mock._handshake_complete = True
-        mock.tls = Mock()
-        mock.tls._peer_certificate = manager.tls_config.certificate
         mock.next_event.return_value = None
         mock.datagrams_to_send.return_value = []
         mock.get_timer.return_value = None
         mock.receive_datagram = Mock()
+        listener._handshake_by_quic_id[id(mock)] = HandshakeCompleted(
+            alpn_protocol="libp2p",
+            cipher_suite=CipherSuite.AES_128_GCM_SHA256,
+            early_data_accepted=False,
+            peer_certificates=[manager.tls_config.certificate],
+            session_resumed=False,
+        )
         return mock
 
     @pytest.mark.trio
@@ -574,3 +581,52 @@ class TestQUICListenerRaceConditions:
 
                 # Cleanup
                 await listener._cleanup_promotion_lock(quic_key)
+
+
+@pytest.mark.trio
+async def test_promoted_inbound_connection_leaves_pending_tracking() -> None:
+    server_key = create_secp256k1_key_pair()
+    server_transport = QUICTransport(server_key.private_key, QUICTransportConfig())
+    state: dict[str, object] = {}
+
+    async def handler(connection: object) -> None:
+        state["connection"] = connection
+        await trio.sleep_forever()
+
+    listener = server_transport.create_listener(handler)
+    client_transport = None
+    try:
+        await listener.listen(create_quic_multiaddr("127.0.0.1", 0, "/quic"))
+        peer_addr = Multiaddr(
+            f"{listener.get_addrs()[0]}/p2p/{ID.from_pubkey(server_key.public_key)}"
+        )
+
+        async with trio.open_nursery() as nursery:
+            client_transport = QUICTransport(
+                create_secp256k1_key_pair().private_key, QUICTransportConfig()
+            )
+            client_transport.set_background_nursery(nursery)
+            client = await client_transport.dial(peer_addr)
+            stream = await client.open_stream()
+            await stream.write(b"hello")
+            with trio.fail_after(8.0):
+                while "connection" not in state:
+                    await trio.sleep(0.02)
+
+            server_connection = state["connection"]
+            quic_key = id(server_connection._quic)  # type: ignore[attr-defined]
+
+            # The connection is live and deduplicated by quic identity ...
+            assert quic_key in listener._conn_by_quic_id
+            # ... but it is no longer a pending handshake. If this entry stays,
+            # the periodic cleanup treats it as an orphan and closes it.
+            assert quic_key not in listener._pending_cid_by_quic_id
+            assert not server_connection.is_closed  # type: ignore[attr-defined]
+
+            await client_transport.close()
+            nursery.cancel_scope.cancel()
+    finally:
+        await listener.close()
+        if client_transport is not None:
+            await client_transport.close()
+        await server_transport.close()

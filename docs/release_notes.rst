@@ -3,6 +3,153 @@ Release Notes
 
 .. towncrier release notes start
 
+py-libp2p v0.8.3 (2026-11-27)
+-----------------------------
+
+Bugfixes
+~~~~~~~~
+
+- Fixed the SECIO key exchange on Windows, which used secp256k1 instead of P-256 and so could not agree on a shared secret with other platforms or implementations. (`#1100 <https://github.com/libp2p/py-libp2p/issues/1100>`__)
+- Leaving ``host.run()`` without calling ``host.close()`` now closes the host's connections, listeners and transports. Previously the teardown in ``Swarm.run()`` ran in an already-cancelled scope and stopped at its first ``await``. (`#1584 <https://github.com/libp2p/py-libp2p/issues/1584>`__)
+- Fixes ping command to give correct complete instruction to run ping-demo while also handle ws case (`#1591 <https://github.com/libp2p/py-libp2p/issues/1591>`__)
+- Fixed the circuit relay example so a source can reach a destination through the relay: the circuit address now names the relay, the destination keeps its relay services running and makes its reservation as soon as it connects, and a malformed log call no longer raises ``TypeError``. (`#1606 <https://github.com/libp2p/py-libp2p/issues/1606>`__)
+- ``tls-client-demo`` in its default echo mode now gets a reply from ``tls-demo``: the server answers ``/echo/1.0.0``, and the client's echo mode uses it instead of the interactive chat protocol, which waited for someone to type at the server. (`#1613 <https://github.com/libp2p/py-libp2p/issues/1613>`__)
+- Raise ``QUICStreamClosedError`` again when writing to a QUIC stream whose sending side has ended, instead of letting aioquic's ``StreamStateError`` through and resetting the stream, which happened with aioquic 1.8 and later. (`#1619 <https://github.com/libp2p/py-libp2p/issues/1619>`__)
+- The WebRTC-Direct listener no longer monkey-patches aioice into a fake local ICE-Lite agent. It uses a full controlled muxed ``Connection``; the dialer still synthesises an ``a=ice-lite`` answer so it remains controlling (aiortc/aioice#114). (`#1626 <https://github.com/libp2p/py-libp2p/issues/1626>`__)
+- ``AutoConnector.stop()`` now cancels the running connect cycle, including in-flight dials and on-demand discovery, and returns only once it has unwound, so no auto-connect dial can register a connection after ``stop()`` returns. (`#1630 <https://github.com/libp2p/py-libp2p/issues/1630>`__)
+- Released retained connection, stream, and task state across QUIC, stream
+  multiplexers, WebSocket, pubsub, Bitswap, and Kad-DHT. Bounded peerstore and
+  swarm bookkeeping, reclaimed inbound connection slots after disconnect, and
+  improved auto-connector recovery after peer churn.
+
+  Persistent peerstores now prune older uncached peers on writes when the
+  datastore exceeds the configured ``max_stored_peers`` limit. It defaults to
+  ``max_records`` (10,000 unless configured).
+
+  Kad-DHT preserves existing local provider publications at capacity.
+  When all slots hold local publications, new publications are refused until
+  a local key is removed with ``unprovide()``. (`#1632 <https://github.com/libp2p/py-libp2p/issues/1632>`__)
+- Bound inbound pubsub subscription state per peer: enforce
+  ``max_subscriptions_per_peer`` / ``max_subscriptions_per_rpc`` and inbound RPC
+  size limits, track per-peer subscription counts, and drop empty ``peer_topics``
+  entries on unsubscribe and disconnect
+  (`GHSA-3p7x-v3jj-qxj7 <https://github.com/libp2p/py-libp2p/security/advisories/GHSA-3p7x-v3jj-qxj7>`__). (`#1633 <https://github.com/libp2p/py-libp2p/issues/1633>`__)
+- Circuit Relay v2 RESERVE now keys reservation admission on the authenticated
+  connection peer and rejects ``msg.peer`` values that do not match, so a
+  connected peer cannot consume reservation slots under unrelated peer IDs
+  (`GHSA-76w5-58f3-9p2g <https://github.com/libp2p/py-libp2p/security/advisories/GHSA-76w5-58f3-9p2g>`__).
+- Enforce yamux per-stream receive-window limits on incoming DATA frames and
+  treat window violations as a protocol error that terminates the session, so a
+  remote peer cannot grow stream buffers without bound
+  (`GHSA-xx4q-fj82-qjp5 <https://github.com/libp2p/py-libp2p/security/advisories/GHSA-xx4q-fj82-qjp5>`__).
+
+
+Features
+~~~~~~~~
+
+- Added Python 3.14 to tox test matrix and supported Python classifiers. (`#1100 <https://github.com/libp2p/py-libp2p/issues/1100>`__)
+- Require aioquic 1.9.1 or later, so that QUIC and WebTransport connections use the post-quantum X25519MLKEM768 key exchange whenever the peer supports it, and stop relying on aioquic internals which it now covers with public API. (`#1619 <https://github.com/libp2p/py-libp2p/issues/1619>`__)
+- Added a synchronous host event bus for typed observability events and expanded
+  Prometheus coverage across libp2p subsystems. Network lifecycle notifees continue
+  to drive connection, stream, and listener callbacks. Existing metrics-channel
+  consumers can receive bus events through a best-effort bridge. (`#1631 <https://github.com/libp2p/py-libp2p/issues/1631>`__)
+
+
+Internal Changes - for py-libp2p Contributors
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+- Run the example programs themselves in the ``demos`` test environment (listener, dialer and printed result, as a user runs them), so a broken example script now fails CI. (`#523 <https://github.com/libp2p/py-libp2p/issues/523>`__)
+- Replaced coincurve and fastecdsa with cryptography for secp256k1 and P-256 keys, since coincurve 21.0.0 cannot be installed on Python 3.14 and later. Signatures are unchanged: deterministic (RFC 6979) and in low-S form. Installing py-libp2p no longer needs GMP, CMake or pkg-config, which were only used to build coincurve and fastecdsa from source. (`#1100 <https://github.com/libp2p/py-libp2p/issues/1100>`__)
+- Moved the iterative Kademlia lookup loop out of ``PeerRouting.find_closest_peers_network`` into a reusable ``Lookup`` engine in ``libp2p.kad_dht.lookup``, with no change in behaviour, as the first step of the #1384 Part 2 plan. (`#1384 <https://github.com/libp2p/py-libp2p/issues/1384>`__)
+- Add js-libp2p WebRTC-Direct interop tests (``@libp2p/webrtc`` 7.0.2): py-libp2p and js-libp2p dial each other with both the v1 and v2 flows. (`#1437 <https://github.com/libp2p/py-libp2p/issues/1437>`__)
+- Added a test that a QUIC handshake between two py-libp2p peers offers and selects the post-quantum X25519MLKEM768 key exchange, so that a dependency change cannot drop it unnoticed. (`#1581 <https://github.com/libp2p/py-libp2p/issues/1581>`__)
+- Updated the test suite for ``multiaddr`` 0.3, which now validates multiaddr bytes eagerly, and silenced two ``pyrefly`` false positives on ``py-multihash`` 4.0.0's ``Multihash`` fields. This restores the CI ``core`` and ``lint`` environments. (`#1620 <https://github.com/libp2p/py-libp2p/issues/1620>`__)
+
+
+py-libp2p v0.8.2 (2026-11-21)
+-----------------------------
+
+Bugfixes
+~~~~~~~~
+
+- Close Gossipsub example hosts during cancellation so normal and churn demos release their TCP sockets on exit. (`#1139 <https://github.com/libp2p/py-libp2p/issues/1139>`__)
+- The WebSocket transport now dials ``/tls/sni/<name>/ws`` addresses: the socket connects to the host before ``/tls``, and ``<name>`` is the TLS server name and the ``Host`` header of the WebSocket upgrade, on direct and SOCKS proxy dials, as in go-libp2p and js-libp2p. Such an address used to fail in ``can_dial`` with ``AttributeError: 'Protocol' object has no attribute 'value'``, and the dial path ignored the name, so a peer behind a TLS-terminating proxy that routes by name (a CDN edge, a tunnel) could not be reached by an address plus a name. (`#1551 <https://github.com/libp2p/py-libp2p/issues/1551>`__)
+- A yamux stream the peer reset now reports ``MuxedStreamReset`` to a bounded
+  ``read(n)``, not ``MuxedStreamEOF``. A remote RST drops the stream's
+  bookkeeping as soon as its receive buffer is drained, after which
+  ``read_stream()`` could no longer tell a reset stream from a closed one, while
+  the unbounded ``read()`` path still reported the reset correctly. A caller
+  reading a body with no declared length -- HTTP/1.1 without ``Content-Length``,
+  server-sent events -- has nothing but that exception to tell a message that was
+  cut off from one that finished, and was told the message finished. Which bytes
+  are delivered is unchanged: a remote reset still takes precedence over data
+  already buffered. (`#1559 <https://github.com/libp2p/py-libp2p/issues/1559>`__)
+- ``KadDHT``'s ``protocol_prefix`` now decides the protocol the DHT speaks and answers
+  on. It was accepted, documented and stored, but every outbound stream and the
+  inbound stream handler used the hardcoded ``/ipfs/kad/1.0.0``, so a DHT built for
+  another network could never reach its own peers; the prefix's only effect was to
+  make ``validate_config`` skip its checks. The id is now derived once with
+  ``protocol_id_for(prefix)`` and threaded through ``RoutingTable``, ``PeerRouting``,
+  ``ValueStore`` and ``ProviderStore``, which also fixes the routing table's
+  server-mode check -- on a ``/mesh`` DHT it admitted peers advertising only
+  ``/ipfs/kad/1.0.0`` and rejected peers speaking ``/mesh/kad/1.0.0``. A ``KadDHT``
+  built without a prefix is unchanged. (`#1562 <https://github.com/libp2p/py-libp2p/issues/1562>`__)
+- Dials now honour ``ConnectionConfig.dial_timeout`` (default 10s). Before, only the AutoConnector used it, so ``host.connect`` to an address that never answers waited for the OS connect timeout, which is minutes. (`#1567 <https://github.com/libp2p/py-libp2p/issues/1567>`__)
+- Require ``certifi >= 2026.10.19``, the first release that removes the compromised
+  eMudhra/emSign CA certificates while keeping the unaffected emSign roots for
+  compatibility, so installing or upgrading py-libp2p replaces a vulnerable CA
+  bundle. Users must also upgrade the installer itself:
+  ``pip >= 26.2.2`` (pip always loads its own bundled certifi in addition to the
+  system store, so older versions keep trusting the compromised certificates even
+  when the OS trust store is up to date) and ``uv >= 0.13.4``. CI, the developer
+  setup script and the interop Docker images now enforce these floors — as minimum
+  versions, not pins — and the Docker images install uv from the official installer
+  instead of the base image's pip and refresh ``ca-certificates``. See the
+  `Python announcement <https://discuss.python.org/t/information-for-python-users-regarding-emudhra-emsign-ca-certificate-security-incident/109576>`__
+  for the full advisory and the affected ``sigstore``, ``conda`` and ``pixi``
+  versions. (`#1571 <https://github.com/libp2p/py-libp2p/issues/1571>`__)
+- Fixed nim-libp2p interop CI by migrating the Nim echo server to the v2 ``Rng`` API and pinning nim-libp2p so the echo binary builds again. (`#1573 <https://github.com/libp2p/py-libp2p/issues/1573>`__)
+- ``/dns6/localhost`` and other ``*.localhost`` names are no longer treated as needing public IPv6, so they can be dialed on hosts with no global IPv6 address. (`#1585 <https://github.com/libp2p/py-libp2p/issues/1585>`__)
+- Add exit for hanged up ``examples/echo/echo``, ``examples/identify/identify``, ``examples/request_response/request_response_demo`` and ``examples/ping/ping`` by introducing ``nursery.cancel_scope.cancel()`` at the end of client branch. (`#1586 <https://github.com/libp2p/py-libp2p/issues/1586>`__)
+- Apply the nim-libp2p Identify response shim only while the interop ping harness
+  runs, instead of at ``ping_test`` import time, so collecting helper unit tests
+  no longer clears Identify fields for unrelated DHT tests under pytest-xdist. (`#1588 <https://github.com/libp2p/py-libp2p/issues/1588>`__)
+- Prevent eviction of local host identity from the peerstore when exceeding max_peers, register host listen addresses into the peerstore on startup, prevent socket and file descriptor leaks on cancelled dials across QUIC and TCP, implement per-address quadratic dial backoff and dial concurrency limiting, and allow Happy Eyeballs to dial all top candidate addresses without discarding peers with identical transport types. (`#1592 <https://github.com/libp2p/py-libp2p/issues/1592>`__)
+- Skip the WebTransport stream-type workaround on aioquic 1.8, which records WebTransport streams itself and removed the private ``_get_or_create_stream`` it relied on. (`#1597 <https://github.com/libp2p/py-libp2p/issues/1597>`__)
+- Bound multistream-select message reads to 64 KiB to prevent pre-authentication
+  memory exhaustion from oversized varint length prefixes during protocol negotiation (`GHSA-hmjq-g7pp-rw3x <https://github.com/libp2p/py-libp2p/security/advisories/GHSA-hmjq-g7pp-rw3x>`__).
+- QUIC: reject peer certificates whose libp2p TLS extension carries an invalid
+  proof-of-possession signature. ``PublicKey.verify()`` returns ``False`` rather than
+  raising, and the result was ignored, so a peer could claim any peer ID
+  (`GHSA-hrfr-7729-443m <https://github.com/libp2p/py-libp2p/security/advisories/GHSA-hrfr-7729-443m>`__).
+
+
+Improved Documentation
+~~~~~~~~~~~~~~~~~~~~~~
+
+- Added runnable Gossipsub version demos (v1.0–v2.0) and a multi-version comparison example under ``examples/pubsub/gossipsub/``. (`#1130 <https://github.com/libp2p/py-libp2p/issues/1130>`__)
+- Refresh WebRTC-Direct v1/v2 dial guidance now that libp2p/specs#715 has merged: the dialer default stays at v1 for wider-network compatibility, and v2 remains opt-in rather than flipping automatically with the spec. (`#1601 <https://github.com/libp2p/py-libp2p/issues/1601>`__)
+
+
+Features
+~~~~~~~~
+
+- Randomise per-round candidate selection in the Kademlia DHT lookup
+  (``find_closest_peers_network``). Each round now draws its ALPHA queries at
+  random from the closest-peer window instead of always taking the strictly
+  closest ALPHA, so a peer that mines an ID next to the target key is no longer
+  guaranteed a slot in the first round and cannot shape the lookup path from the
+  first hop. The ``BETA`` closest peers are still contacted before the lookup
+  returns, so randomised admission cannot end a lookup while the nearest peers
+  are unqueried. (`#1384 <https://github.com/libp2p/py-libp2p/issues/1384>`__)
+
+
+Miscellaneous Changes
+~~~~~~~~~~~~~~~~~~~~~
+
+- `#1577 <https://github.com/libp2p/py-libp2p/issues/1577>`__, `#1582 <https://github.com/libp2p/py-libp2p/issues/1582>`__, `#1583 <https://github.com/libp2p/py-libp2p/issues/1583>`__, `#1587 <https://github.com/libp2p/py-libp2p/issues/1587>`__, `#1602 <https://github.com/libp2p/py-libp2p/issues/1602>`__
+
+
 py-libp2p v0.8.1 (2026-10-23)
 -----------------------------
 

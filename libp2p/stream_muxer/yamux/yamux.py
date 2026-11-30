@@ -180,6 +180,9 @@ class YamuxStream(IMuxedStream):
         # holding unread buffered data (used by the stale-stream sweeper to
         # reclaim the entry after a grace period). 0.0 = not fully closed yet.
         self._closed_at = 0.0
+        # Full application close abandons reads, unlike a deliberate write
+        # half-close. Give the peer time to finish before resetting this side.
+        self._read_abandoned_at: float | None = None
         self.send_window = DEFAULT_WINDOW_SIZE
         self.recv_window = DEFAULT_WINDOW_SIZE
         self.window_lock = trio.Lock()
@@ -595,6 +598,21 @@ class YamuxStream(IMuxedStream):
 
     async def close(self) -> None:
         self._log_perf_yamux_summary()
+        try:
+            await self._close_locked()
+        finally:
+            # Cancellation derives from BaseException and would otherwise skip
+            # the finalize below (it is reached only after the FIN write),
+            # stranding this stream in the connection's registries. NetStream
+            # shields its own close, but the muxed stream is also closed
+            # directly by other callers.
+            with trio.CancelScope() as finalize_scope:
+                finalize_scope.shield = True
+                await self.conn._finalize_stream(
+                    self, fully_closed=(self.send_closed and self.recv_closed)
+                )
+
+    async def _close_locked(self) -> None:
         async with self.close_lock:
             if not self.send_closed:
                 logger.debug(f"Half-closing stream {self.stream_id} (local end)")
@@ -620,37 +638,42 @@ class YamuxStream(IMuxedStream):
                 # Stream is half-closed but not fully closed
                 self.closed = False
 
-            # Release the backlog slot now that the local side is done with
-            # this stream. If the peer already closed its side as well, drop
-            # the stream bookkeeping entirely.
-            await self.conn._finalize_stream(
-                self, fully_closed=(self.send_closed and self.recv_closed)
-            )
+    async def close_read(self) -> None:
+        """Abandon reads, allowing a grace period for the peer's FIN."""
+        if not self.recv_closed and self._read_abandoned_at is None:
+            self._read_abandoned_at = trio.current_time()
 
     async def reset(self) -> None:
-        if not self.closed:
-            async with self.close_lock:
-                logger.debug(f"Resetting stream {self.stream_id}")
-                try:
-                    header = struct.pack(
-                        YAMUX_HEADER_FORMAT,
-                        0,
-                        TYPE_WINDOW_UPDATE,
-                        FLAG_RST,
-                        self.stream_id,
-                        0,
-                    )
-                    await self.conn._write_frame(header)
-                except (RawConnError, ConnectionClosedError) as e:
-                    logger.debug(f"Error sending RST, connection likely closed: {e}")
-                finally:
-                    self.closed = True
-                    self.send_closed = True
-                    self.recv_closed = True
-                    self.reset_received = True  # Mark as reset
+        try:
+            if not self.closed:
+                async with self.close_lock:
+                    logger.debug(f"Resetting stream {self.stream_id}")
+                    try:
+                        header = struct.pack(
+                            YAMUX_HEADER_FORMAT,
+                            0,
+                            TYPE_WINDOW_UPDATE,
+                            FLAG_RST,
+                            self.stream_id,
+                            0,
+                        )
+                        await self.conn._write_frame(header)
+                    except (RawConnError, ConnectionClosedError) as e:
+                        logger.debug(
+                            f"Error sending RST, connection likely closed: {e}"
+                        )
+                    finally:
+                        self.closed = True
+                        self.send_closed = True
+                        self.recv_closed = True
+                        self.reset_received = True  # Mark as reset
+        finally:
             # A reset kills the stream in both directions immediately, so the
-            # backlog slot can be released and the bookkeeping dropped.
-            await self.conn._finalize_stream(self, fully_closed=True)
+            # backlog slot can be released and the bookkeeping dropped. Shield
+            # this step so cancellation cannot strand the entry.
+            with trio.CancelScope() as finalize_scope:
+                finalize_scope.shield = True
+                await self.conn._finalize_stream(self, fully_closed=True)
 
     def set_deadline(self, ttl: int) -> None:
         """
@@ -809,6 +832,14 @@ class Yamux(IMuxedConn):
                 self.event_shutting_down.set()
                 # Close channel to unblock accept_stream
                 self.new_stream_send_channel.close()
+                # go-yamux's Session.Close tears the session down synchronously
+                # and waits for the send/recv goroutines to exit.  Cancel the
+                # muxer's background loops here instead of relying on the RTT
+                # loop's 30s sleep to notice the shutdown flag, otherwise a
+                # retired connection keeps its task tree (and all objects
+                # reachable from it) alive long after it closed.
+                if self._nursery is not None:
+                    self._nursery.cancel_scope.cancel()
                 for stream in self.streams.values():
                     stream.closed = True
                     stream.send_closed = True
@@ -824,14 +855,15 @@ class Yamux(IMuxedConn):
         except Exception as e:
             logger.debug(f"Error closing secured_conn for peer {self.peer_id}: {e}")
         self.event_closed.set()
-        if self.on_close:
+        on_close = getattr(self, "on_close", None)
+        if on_close:
             logger.debug(f"Calling on_close in Yamux.close for peer {self.peer_id}")
-            if inspect.iscoroutinefunction(self.on_close):
-                if self.on_close is not None:
-                    await self.on_close()
+            if inspect.iscoroutinefunction(on_close):
+                if on_close is not None:
+                    await on_close()
             else:
-                if self.on_close is not None:
-                    await self.on_close()
+                if on_close is not None:
+                    await on_close()
         await trio.sleep(0.1)
 
     @property
@@ -907,7 +939,13 @@ class Yamux(IMuxedConn):
                 f"{self.stream_backlog_semaphore.value}"
             )
 
-        # If stream is rejected or errors, release the semaphore
+        # If stream is rejected, errors, or the caller is cancelled, release
+        # the bookkeeping and the backlog slot: the stream was never returned,
+        # so no caller can ever close it.  Cancellation derives from
+        # BaseException, so an ``except Exception`` here used to leave the
+        # stream, its buffer and its event registered and keep the backlog slot
+        # charged for the lifetime of the connection; enough of those and
+        # ``open_stream`` blocks forever on a full semaphore.
         try:
             header = struct.pack(
                 YAMUX_HEADER_FORMAT,
@@ -920,18 +958,20 @@ class Yamux(IMuxedConn):
             logger.debug(f"Sending SYN header for stream {stream_id}")
             await self._write_frame(header)
             return stream
-        except Exception as e:
-            self.stream_backlog_semaphore.release()
-            stream._backlog_slot_released = True
-            # Clean up stream if SYN fails
-            async with self.streams_lock:
-                if stream_id in self.streams:
-                    del self.streams[stream_id]
-                if stream_id in self.stream_buffers:
-                    del self.stream_buffers[stream_id]
-                if stream_id in self.stream_events:
-                    del self.stream_events[stream_id]
-            raise MuxedStreamError(f"Failed to send SYN: {e}") from e
+        except BaseException as e:
+            with trio.CancelScope() as cleanup_scope:
+                cleanup_scope.shield = True
+                if not stream._backlog_slot_released:
+                    stream._backlog_slot_released = True
+                    if stream._owns_backlog_slot:
+                        self.stream_backlog_semaphore.release()
+                async with self.streams_lock:
+                    self.streams.pop(stream_id, None)
+                    self.stream_buffers.pop(stream_id, None)
+                    self.stream_events.pop(stream_id, None)
+            if isinstance(e, Exception):
+                raise MuxedStreamError(f"Failed to send SYN: {e}") from e
+            raise
 
     async def accept_stream(self) -> IMuxedStream:
         """
@@ -1051,12 +1091,29 @@ class Yamux(IMuxedConn):
             )
         return reclaimed
 
+    async def _reset_abandoned_streams(self, now: float | None = None) -> int:
+        """Bound the lifetime of streams fully closed by the application."""
+        if now is None:
+            now = trio.current_time()
+        async with self.streams_lock:
+            abandoned = [
+                stream
+                for stream in self.streams.values()
+                if stream._read_abandoned_at is not None
+                and not stream.recv_closed
+                and now - stream._read_abandoned_at >= _STALE_STREAM_GRACE_SECONDS
+            ]
+        for stream in abandoned:
+            await stream.reset()
+        return len(abandoned)
+
     async def _stale_stream_sweeper(self) -> None:
         """Periodically reclaim bookkeeping of fully-closed stale streams."""
         while not self.event_shutting_down.is_set():
             await trio.sleep(_STALE_STREAM_SWEEP_INTERVAL)
             if self.event_shutting_down.is_set():
                 break
+            await self._reset_abandoned_streams()
             async with self.streams_lock:
                 self._sweep_stale_streams()
 
@@ -1191,6 +1248,29 @@ class Yamux(IMuxedConn):
         with trio.fail_after(_yamux_data_read_timeout()):
             return await read_exactly(self.secured_conn, length)
 
+    async def _go_away_protocol_error(self, reason: str) -> None:
+        """
+        Treat a session-level protocol violation like go-yamux:
+        send GO_AWAY(protocol error) and tear down the connection.
+        """
+        logger.error(
+            "Yamux protocol error for peer %s: %s",
+            self.peer_id,
+            reason,
+        )
+        await self.close(GO_AWAY_PROTOCOL_ERROR)
+
+    def _recv_window_for(self, stream_id: int) -> int | None:
+        """
+        Return the stream's receive window, or None if the stream is unknown.
+
+        Caller must hold ``streams_lock``.
+        """
+        stream = self.streams.get(stream_id)
+        if stream is None:
+            return None
+        return stream.recv_window
+
     async def handle_incoming(self) -> None:
         logger.debug(f"Yamux handle_incoming() started for peer {self.peer_id}")
         while not self.event_shutting_down.is_set():
@@ -1285,6 +1365,17 @@ class Yamux(IMuxedConn):
                     await self._cleanup_on_error()
                     break
                 if (typ == TYPE_DATA or typ == TYPE_WINDOW_UPDATE) and flags & FLAG_SYN:
+                    # New streams start at DEFAULT_WINDOW_SIZE. Reject before
+                    # allocating / buffering when SYN+DATA exceeds that window
+                    # (GHSA-xx4q-fj82-qjp5 / go-yamux ErrRecvWindowExceeded).
+                    if typ == TYPE_DATA and length > DEFAULT_WINDOW_SIZE:
+                        await self._go_away_protocol_error(
+                            f"SYN DATA length={length} exceeds initial "
+                            f"recv_window={DEFAULT_WINDOW_SIZE} on stream "
+                            f"{stream_id}"
+                        )
+                        break
+
                     syn_payload: bytes = b""
                     syn_payload_err: IncompleteReadError | None = None
                     if typ == TYPE_DATA and length > 0:
@@ -1320,15 +1411,9 @@ class Yamux(IMuxedConn):
                                     f"{stream_id}: window={length}"
                                 )
                             elif typ == TYPE_DATA and length > 0:
+                                # Pre-checked against DEFAULT_WINDOW_SIZE above.
                                 self.stream_buffers[stream_id].extend(syn_payload)
                                 stream.recv_window -= len(syn_payload)
-                                if stream.recv_window < 0:
-                                    logger.warning(
-                                        f"Stream {stream_id}: peer exceeded "
-                                        f"receive window by "
-                                        f"{-stream.recv_window} bytes"
-                                    )
-                                    stream.recv_window = 0
                                 self.stream_events[stream_id].set()
                                 logger.debug(
                                     f"Read {length} bytes with SYN "
@@ -1404,6 +1489,19 @@ class Yamux(IMuxedConn):
                 elif (
                     typ == TYPE_DATA or typ == TYPE_WINDOW_UPDATE
                 ) and flags & FLAG_ACK:
+                    # Enforce receive window before accepting ACK+DATA body
+                    # (GHSA-xx4q-fj82-qjp5 / go-yamux ErrRecvWindowExceeded).
+                    if typ == TYPE_DATA and length > 0:
+                        async with self.streams_lock:
+                            ack_recv_window = self._recv_window_for(stream_id)
+                        if ack_recv_window is not None and length > ack_recv_window:
+                            await self._go_away_protocol_error(
+                                f"ACK DATA length={length} exceeds "
+                                f"recv_window={ack_recv_window} on stream "
+                                f"{stream_id}"
+                            )
+                            break
+
                     ack_payload: bytes = b""
                     ack_payload_err: IncompleteReadError | None = None
                     if typ == TYPE_DATA and length > 0:
@@ -1436,18 +1534,9 @@ class Yamux(IMuxedConn):
                                     if stream_id in self.stream_events:
                                         self.stream_events[stream_id].set()
                                 else:
+                                    # Pre-checked against recv_window above.
                                     self.stream_buffers[stream_id].extend(ack_payload)
-                                    self.streams[stream_id].recv_window -= len(
-                                        ack_payload
-                                    )
-                                    if self.streams[stream_id].recv_window < 0:
-                                        logger.warning(
-                                            f"Stream {stream_id}: peer exceeded "
-                                            f"receive window by "
-                                            f"{-self.streams[stream_id].recv_window}"
-                                            f" bytes"
-                                        )
-                                        self.streams[stream_id].recv_window = 0
+                                    stream.recv_window -= len(ack_payload)
                                     self.stream_events[stream_id].set()
                                     logger.debug(
                                         f"Received ACK with {length} bytes "
@@ -1511,6 +1600,21 @@ class Yamux(IMuxedConn):
                             f"{length} for peer {self.peer_id}, rtt={self._rtt:.4f}s"
                         )
                 elif typ == TYPE_DATA:
+                    # Enforce receive window before reading / buffering the
+                    # body. Previously a negative window was only logged and
+                    # clamped to zero, allowing unbounded buffer growth
+                    # (GHSA-xx4q-fj82-qjp5). Match go-yamux: treat as a
+                    # protocol error and terminate the session.
+                    if length > 0:
+                        async with self.streams_lock:
+                            data_recv_window = self._recv_window_for(stream_id)
+                        if data_recv_window is not None and length > data_recv_window:
+                            await self._go_away_protocol_error(
+                                f"DATA length={length} exceeds "
+                                f"recv_window={data_recv_window} on stream "
+                                f"{stream_id}"
+                            )
+                            break
                     try:
                         logger.debug(
                             f"Yamux handle_incoming() reading {length} bytes "
@@ -1549,45 +1653,54 @@ class Yamux(IMuxedConn):
                             f"Yamux handle_incoming() received {data_len} bytes "
                             f"data for stream {stream_id}, peer {self.peer_id}"
                         )
+                        recv_window_exceeded = False
+                        exceeded_recv_window = 0
                         async with self.streams_lock:
                             if stream_id in self.streams:
-                                self.stream_buffers[stream_id].extend(data)
-                                self.streams[stream_id].recv_window -= len(data)
-                                if self.streams[stream_id].recv_window < 0:
-                                    logger.warning(
-                                        f"Stream {stream_id}: peer exceeded "
-                                        f"receive window by "
-                                        f"{-self.streams[stream_id].recv_window}"
-                                        f" bytes"
-                                    )
-                                    self.streams[stream_id].recv_window = 0
-                                # Always set event, even if no data
-                                # in case FIN/RST is set
-                                self.stream_events[stream_id].set()
-
-                                if flags & FLAG_FIN:
-                                    logger.debug(
-                                        f"Received FIN for stream {self.peer_id}:"
-                                        f"{stream_id}, marking recv_closed"
-                                    )
-                                    self.streams[stream_id].recv_closed = True
-                                    if self.streams[stream_id].send_closed:
-                                        self.streams[stream_id].closed = True
-
-                                if flags & FLAG_RST:
-                                    logger.debug(
-                                        f"Resetting stream {stream_id} for peer"
-                                        f"{self.peer_id} (RST on DATA)"
-                                    )
-                                    self.streams[stream_id].closed = True
-                                    self.streams[stream_id].reset_received = True
-                                    # Wake up reader
+                                stream = self.streams[stream_id]
+                                # Defensive re-check under lock. Do not buffer
+                                # on violation (go-yamux ErrRecvWindowExceeded).
+                                if data_len > stream.recv_window:
+                                    recv_window_exceeded = True
+                                    exceeded_recv_window = stream.recv_window
+                                else:
+                                    self.stream_buffers[stream_id].extend(data)
+                                    stream.recv_window -= data_len
+                                    # Always set event, even if no data
+                                    # in case FIN/RST is set
                                     self.stream_events[stream_id].set()
 
-                                if self.streams[stream_id].closed:
-                                    self._finalize_stream_locked(
-                                        self.streams[stream_id], fully_closed=True
-                                    )
+                                    if flags & FLAG_FIN:
+                                        logger.debug(
+                                            f"Received FIN for stream {self.peer_id}:"
+                                            f"{stream_id}, marking recv_closed"
+                                        )
+                                        stream.recv_closed = True
+                                        if stream.send_closed:
+                                            stream.closed = True
+
+                                    if flags & FLAG_RST:
+                                        logger.debug(
+                                            f"Resetting stream {stream_id} for peer"
+                                            f"{self.peer_id} (RST on DATA)"
+                                        )
+                                        stream.closed = True
+                                        stream.reset_received = True
+                                        # Wake up reader
+                                        self.stream_events[stream_id].set()
+
+                                    if stream.closed:
+                                        self._finalize_stream_locked(
+                                            stream, fully_closed=True
+                                        )
+
+                        if recv_window_exceeded:
+                            await self._go_away_protocol_error(
+                                f"DATA length={data_len} exceeds "
+                                f"recv_window={exceeded_recv_window} "
+                                f"on stream {stream_id}"
+                            )
+                            break
 
                     except trio.TooSlowError:
                         raise
@@ -1742,12 +1855,13 @@ class Yamux(IMuxedConn):
         self.event_closed.set()
 
         # Call on_close callback if provided
-        if self.on_close:
+        on_close = getattr(self, "on_close", None)
+        if on_close:
             logger.debug(f"Calling on_close for peer {self.peer_id}")
             try:
-                if inspect.iscoroutinefunction(self.on_close):
-                    await self.on_close()
+                if inspect.iscoroutinefunction(on_close):
+                    await on_close()
                 else:
-                    self.on_close()
+                    on_close()
             except Exception as callback_error:
                 logger.error(f"Error in on_close callback: {callback_error}")
