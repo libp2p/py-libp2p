@@ -17,6 +17,7 @@ from libp2p.bitswap.cid import (
     compute_cid_v1_obj,
     get_cid_prefix,
     parse_cid,
+    reconstruct_cid_from_prefix_and_data,
     verify_cid,
 )
 
@@ -192,6 +193,19 @@ def test_get_cid_prefix_multibyte_varint():
     assert len(prefix) == 5, f"Expected 5, got {len(prefix)}"
     assert prefix[0] == 0x01  # CIDv1
     assert prefix[1:3] == bytes([0x85, 0x01])  # 2-byte varint
+
+
+def test_get_cid_prefix_cidv0():
+    """CIDv0 blocks need a non-empty prefix in v1.1.0+ Block messages."""
+    data = b"cidv0 block"
+    cid = compute_cid_v0(data)
+
+    prefix = get_cid_prefix(cid)
+
+    # version 0, dag-pb (0x70), sha2-256 (0x12), 32-byte digest (0x20),
+    # as produced by go-cid's Prefix().Bytes() and expected by boxo.
+    assert prefix == bytes([0x00, 0x70, 0x12, 0x20])
+    assert reconstruct_cid_from_prefix_and_data(prefix, data) == cid
 
 
 def test_verify_cid_multibyte_varint():
