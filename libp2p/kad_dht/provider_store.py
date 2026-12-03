@@ -442,7 +442,9 @@ class ProviderStore:
             return local_providers[:count]
 
         find_start = time.monotonic()
-        all_providers: list[PeerInfo] = []
+        # Keyed by peer ID: a responder repeating one provider must not fill
+        # `count` by itself and end the lookup (go-libp2p dedupes the same way).
+        providers_by_id: dict[ID, PeerInfo] = {}
 
         async def query(peer_id: ID) -> list[ID]:
             """Send GET_PROVIDERS to one peer; return the closer peers it names."""
@@ -454,7 +456,7 @@ class ProviderStore:
                     ) = await self._get_providers_from_peer_with_closers(peer_id, key)
                     for provider in providers or []:
                         self.add_provider(key, provider)
-                    all_providers.extend(providers or [])
+                        providers_by_id.setdefault(provider.peer_id, provider)
                     return list(closer_peers or [])
             except trio.Cancelled:
                 logger.debug(f"Query for providers from {peer_id} cancelled")
@@ -471,10 +473,11 @@ class ProviderStore:
             self.peer_routing.closest_known_peers(key),
             query,
             local_id=self.local_peer_id,
-            done=lambda: len(all_providers) >= count,
+            done=lambda: len(providers_by_id) >= count,
         )
         await lookup.run()
         queried_peers = lookup.queried_peers
+        all_providers = list(providers_by_id.values())
 
         logger.debug(f"Found {len(all_providers)} providers for key {key.hex()}")
 

@@ -633,6 +633,37 @@ class TestProviderStore:
         assert asked == [start, holder]
         mock_peer_routing.find_closest_peers_network.assert_not_awaited()
 
+    @pytest.mark.trio
+    async def test_find_providers_duplicates_do_not_end_the_lookup(self):
+        """
+        One peer repeating the same provider must not satisfy ``count`` and
+        cancel the queries that would find the others: providers are counted
+        and returned once per peer ID.
+        """
+        mock_host = Mock()
+        mock_peer_routing = AsyncMock()
+        store = ProviderStore(host=mock_host, peer_routing=mock_peer_routing)
+        spammer = ID.from_base58("QmPeer1")
+        honest = ID.from_base58("QmPeer2")
+        mock_peer_routing.closest_known_peers = Mock(return_value=[spammer, honest])
+        repeated = PeerInfo(ID.from_base58("QmRemote123"), [])
+        other = PeerInfo(ID.from_base58("QmRemote456"), [])
+
+        async def get_providers(peer_id: ID, key: bytes):
+            if peer_id == spammer:
+                return [repeated] * 5, []
+            await trio.sleep(0.01)  # answers after the spammer
+            return [other], []
+
+        with patch.object(
+            store, "_get_providers_from_peer_with_closers", side_effect=get_providers
+        ):
+            result = await store.find_providers(b"test_key", count=2)
+
+        assert sorted(p.peer_id.to_base58() for p in result) == sorted(
+            [repeated.peer_id.to_base58(), other.peer_id.to_base58()]
+        )
+
     def test_edge_case_empty_key(self):
         """Test handling of empty key."""
         store = ProviderStore(host=mock_host)
