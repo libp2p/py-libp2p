@@ -9,9 +9,10 @@ drives it, without sockets.
 import random
 
 import pytest
+import trio
 
 from libp2p.crypto.ed25519 import create_new_key_pair
-from libp2p.kad_dht.common import BETA
+from libp2p.kad_dht.common import ALPHA, BETA
 from libp2p.kad_dht.lookup import Lookup
 from libp2p.kad_dht.utils import sort_peer_ids_by_distance
 from libp2p.peer.id import ID
@@ -102,3 +103,48 @@ async def test_same_seed_same_queries() -> None:
         lookup = Lookup(TARGET, net[:5], query, local_id=me, rng=random.Random(9))
         runs.append((await lookup.run(), lookup.queried_peers, lookup.rounds))
     assert runs[0] == runs[1]
+
+
+@pytest.mark.trio
+async def test_done_stops_the_lookup_and_cancels_queries_in_flight() -> None:
+    """
+    Once ``done()`` holds (quorum reached, enough providers), the queries still
+    in flight are cancelled and no further round starts.
+    """
+    me, *start = _peers(ALPHA + 1)
+    fast = start[0]
+    answered: list[ID] = []
+    cancelled: list[ID] = []
+
+    async def query(peer: ID) -> list[ID]:
+        if peer == fast:
+            answered.append(peer)
+            return _peers(5)  # would otherwise feed a second round
+        try:
+            await trio.sleep_forever()
+        finally:
+            cancelled.append(peer)
+        return []  # pragma: no cover - sleep_forever never returns
+
+    lookup = Lookup(TARGET, start, query, local_id=me, done=lambda: bool(answered))
+    with trio.fail_after(2):
+        await lookup.run()
+
+    # Every query that started, other than the one that answered, was
+    # cancelled; once done() held, no more were dispatched.
+    assert answered == [fast]
+    assert lookup.query_count == len(cancelled) + 1 <= ALPHA
+    assert set(cancelled) <= set(start[1:])
+    assert lookup.rounds == 1
+
+
+@pytest.mark.trio
+async def test_done_already_true_sends_no_query() -> None:
+    me, *start = _peers(4)
+
+    async def query(peer: ID) -> list[ID]:  # pragma: no cover - never called
+        raise AssertionError
+
+    lookup = Lookup(TARGET, start, query, local_id=me, done=lambda: True)
+    assert await lookup.run() == start
+    assert lookup.query_count == 0

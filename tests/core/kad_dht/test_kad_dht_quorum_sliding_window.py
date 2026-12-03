@@ -57,17 +57,17 @@ def _make_dht() -> KadDHT:
 
 def _patch_peer_lookup(dht: KadDHT, peers: list[ID]):
     """
-    Mock the network peer lookup used by put_value/get_value.
+    Pin the peers that put_value and get_value start from.
 
-    get_value/put_value resolve candidate peers via
-    ``peer_routing.find_closest_peers_network`` (an iterative FIND_NODE
-    lookup over real network streams). For method-level tests we replace
-    that lookup with the fixed peer list.
+    put_value resolves its targets with ``find_closest_peers_network`` (an
+    iterative FIND_NODE over real streams); get_value starts its single
+    GET_VALUE lookup from ``closest_known_peers`` (#1384). For method-level
+    tests both return the fixed peer list.
     """
-    return patch.object(
+    return patch.multiple(
         dht.peer_routing,
-        "find_closest_peers_network",
-        new=AsyncMock(return_value=peers),
+        find_closest_peers_network=AsyncMock(return_value=peers),
+        closest_known_peers=MagicMock(return_value=peers),
     )
 
 
@@ -97,9 +97,10 @@ class TestGetValueQuorumEarlyStop:
             peer, key_bytes, return_record=False, return_closer_peers=False
         ):
             query_count[0] += 1
-            idx = peers.index(peer)
-            if idx < 2:
-                # First 2 peers return quickly with valid records
+            # Peers are drawn at random each round, so pick the fast ones by
+            # call order rather than by position in the start list.
+            if query_count[0] <= 2:
+                # First 2 queries return quickly with valid records
                 await trio.sleep(0.01)
                 rec = Record()
                 rec.key = key_bytes
@@ -117,7 +118,9 @@ class TestGetValueQuorumEarlyStop:
             patch.object(dht.value_store, "_get_from_peer", side_effect=mock_get),
             patch.object(dht, "validator", SimpleValidator()),
         ):
-            result = await dht.get_value("test-key", quorum=2)
+            # The slow queries must be cancelled, not waited out.
+            with trio.fail_after(2):
+                result = await dht.get_value("test-key", quorum=2)
 
         assert result == b"test-value"
         # Quorum=2 means after ALPHA peers are dispatched and 2 return valid,
@@ -283,3 +286,51 @@ class TestGetValueSlidingWindow:
             f"peer 2 at {started_at[2]:.3f}. "
             "Sliding window not working in get_value."
         )
+
+
+# ---------------------------------------------------------------------------
+# get_value: one lookup (#1384)
+# ---------------------------------------------------------------------------
+
+
+class TestGetValueSingleLookup:
+    @pytest.mark.trio
+    async def test_get_value_follows_closer_peers_without_find_node(self):
+        """
+        get_value runs one GET_VALUE lookup: it never runs a FIND_NODE lookup
+        first, and it reaches a record held by a peer it only learns about
+        from another peer's answer.
+        """
+        dht = _make_dht()
+        start, holder = _make_peer_id("start"), _make_peer_id("holder")
+        asked: list[ID] = []
+
+        async def mock_get(
+            peer, key_bytes, return_record=False, return_closer_peers=False
+        ):
+            asked.append(peer)
+            if peer == start:
+                return (None, [holder])
+            rec = Record()
+            rec.key = key_bytes
+            rec.value = b"found"
+            rec.timeReceived = str(int(time.time()))
+            return (rec, [])
+
+        find_node = AsyncMock(return_value=[start])
+        with (
+            patch.multiple(
+                dht.peer_routing,
+                find_closest_peers_network=find_node,
+                closest_known_peers=MagicMock(return_value=[start]),
+            ),
+            patch.object(dht.value_store, "get", return_value=None),
+            patch.object(dht.value_store, "_get_from_peer", side_effect=mock_get),
+            patch.object(dht.value_store, "_store_at_peer", new=AsyncMock()),
+            patch.object(dht, "validator", SimpleValidator()),
+        ):
+            result = await dht.get_value("test-key")
+
+        assert result == b"found"
+        assert asked == [start, holder]
+        find_node.assert_not_awaited()

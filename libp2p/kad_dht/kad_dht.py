@@ -38,7 +38,6 @@ from libp2p.discovery.random_walk.rt_refresh_manager import RTRefreshManager
 from libp2p.io.exceptions import IncompleteReadError, MessageTooLarge
 from libp2p.kad_dht.utils import (
     maybe_consume_signed_record,
-    sort_peer_ids_by_distance,
 )
 from libp2p.network.stream.net_stream import (
     INetStream,
@@ -63,9 +62,6 @@ from .common import (
     ALPHA,
     BUCKET_SIZE,
     MAX_DHT_MESSAGE_SIZE,
-    MAX_LOOKUP_CANDIDATES,
-    MAX_LOOKUP_DURATION,
-    MAX_LOOKUP_QUERIES,
     MAX_PROVIDERS_PER_MSG,
     MAX_RECORD_AGE,
     MAX_RECORD_SIZE,
@@ -76,6 +72,7 @@ from .common import (
     protocol_id_for,
 )
 from .events import KadDhtEvent
+from .lookup import Lookup
 from .pb.kademlia_pb2 import (
     Message,
     Record,
@@ -1499,14 +1496,6 @@ class KadDHT(Service):
             self.host.get_event_bus().emit(get_event)
             return value_record.value
 
-        # 2. Get closest peers via network lookup (iterative FIND_NODE)
-        closest_peers = [
-            peer
-            for peer in await self.peer_routing.find_closest_peers_network(key_bytes)
-            if peer != self.local_peer_id
-        ]
-        logger.debug(f"Searching {len(closest_peers)} peers for value")
-
         # Collect valid records from peers: mapping peer -> Record
         valid_records: list[tuple[ID, Record]] = []
         # Per spec: Pb = peers that returned the best value
@@ -1517,28 +1506,10 @@ class KadDHT(Service):
         peers_with_no_record: set[ID] = set()
         # Track best value for comparison (use list as mutable container)
         best_value_container: list[bytes | None] = [None]
-
-        # 3. Query peers using a semaphore-based sliding window (up to ALPHA
-        #    concurrent queries). A new query starts as soon as any finishes.
-        #
-        #    When quorum is reached:
-        #    - Cancel all outstanding queries (per spec)
-        #    - This ensures we return quickly once we have enough answers
         total_responses_list: list[int] = [0]
-        sem = trio.Semaphore(ALPHA)
-        quorum_reached = trio.Event()
-        # Track queried peers to avoid duplicates
-        queried_peers: set[ID] = set()
-        # Candidate peers for iterative lookup (closer peers from responses)
-        # Use list wrapper for mutable reference in closure
-        candidate_peers_wrapper: list[list[ID]] = [list(closest_peers)]
-        # Per-query cancel scopes for the in-flight queries below. Each query
-        # runs in its own scope so that, when quorum is reached, we can cancel
-        # the outstanding slow queries without cancelling the scheduling loop
-        # (which must keep running to stop dispatching and collect the results).
-        query_scopes: list[trio.CancelScope] = []
 
-        async def query_one(peer: ID) -> None:
+        async def query(peer: ID) -> list[ID]:
+            """Send GET_VALUE to one peer; return the closer peers it names."""
             closer_peers: list[ID] = []
             try:
                 with trio.move_on_after(QUERY_TIMEOUT):
@@ -1547,7 +1518,7 @@ class KadDHT(Service):
                     )
                     if result is None or not isinstance(result, tuple):
                         peers_with_no_record.add(peer)
-                        return
+                        return []
                     rec, closer_peers = result
                     if rec is not None:
                         total_responses_list[0] += 1
@@ -1587,16 +1558,6 @@ class KadDHT(Service):
 
                             valid_records.append((peer, rec))
                             logger.debug(f"Found valid record at peer {peer}")
-                            if quorum and len(valid_records) >= quorum:
-                                logger.debug(
-                                    f"Quorum reached "
-                                    f"({len(valid_records)} valid records)"
-                                )
-                                quorum_reached.set()
-                                # Per spec: cancel outstanding requests only
-                                # (not the scheduling loop below)
-                                for scope in query_scopes:
-                                    scope.cancel()
                         except Exception as e:
                             peers_with_no_record.add(peer)
                             logger.debug(
@@ -1608,61 +1569,29 @@ class KadDHT(Service):
             except Exception as e:
                 peers_with_no_record.add(peer)
                 logger.debug(f"Error querying peer {peer}: {e}")
-            finally:
-                # Add closer peers from response to candidates for iterative lookup
-                if closer_peers:
-                    candidates = candidate_peers_wrapper[0]
-                    for cp in closer_peers:
-                        if (
-                            cp not in queried_peers
-                            and cp not in candidates
-                            and cp != self.local_peer_id
-                            and len(candidates) < MAX_LOOKUP_CANDIDATES
-                        ):
-                            candidates.append(cp)
-                    # Re-sort candidates by distance to key (per spec)
-                    candidate_peers_wrapper[0] = sort_peer_ids_by_distance(
-                        key_bytes, candidates
-                    )
-                sem.release()
+            return list(closer_peers or [])
 
-        async def run_query(peer: ID, scope: trio.CancelScope) -> None:
-            """Run a single peer query inside its own quorum cancel scope."""
-            with scope:
-                await query_one(peer)
+        def quorum_reached() -> bool:
+            return bool(quorum) and len(valid_records) >= quorum
 
-        async with trio.open_nursery() as nursery:
-            # Iterative lookup: query peers, add closer peers, continue
-            while (
-                candidate_peers_wrapper[0]
-                and not quorum_reached.is_set()
-                and len(queried_peers) < MAX_LOOKUP_QUERIES
-                and time.monotonic() - get_start < MAX_LOOKUP_DURATION
-            ):
-                # Take next unqueried peer from candidates
-                while candidate_peers_wrapper[0]:
-                    peer = candidate_peers_wrapper[0].pop(0)
-                    if peer not in queried_peers:
-                        queried_peers.add(peer)
-                        break
-                else:
-                    break
-
-                await sem.acquire()
-                if quorum_reached.is_set():
-                    sem.release()
-                    break
-                scope = trio.CancelScope()
-                query_scopes.append(scope)
-                nursery.start_soon(run_query, peer, scope)
-
-        if len(queried_peers) >= MAX_LOOKUP_QUERIES:
-            logger.debug(
-                "Value lookup stopped at query cap (%d peers)", MAX_LOOKUP_QUERIES
-            )
+        # 2. One iterative lookup that sends GET_VALUE (#1384). It starts from
+        #    the closest peers we already know, follows the closer peers each
+        #    answer names, and draws each round at random like FIND_NODE. Once
+        #    quorum is reached the outstanding requests are cancelled (per spec).
+        lookup = Lookup(
+            key_bytes,
+            self.peer_routing.closest_known_peers(key_bytes),
+            query,
+            local_id=self.local_peer_id,
+            done=quorum_reached,
+        )
+        closest_peers = await lookup.run()
+        queried_peers = lookup.queried_peers
+        if quorum_reached():
+            logger.debug(f"Quorum reached ({len(valid_records)} valid records)")
         logger.debug(
             f"get_value query complete: {total_responses_list[0]} responses, "
-            f"{len(valid_records)} valid records from {len(closest_peers)} peers"
+            f"{len(valid_records)} valid records from {len(queried_peers)} peers"
         )
 
         # 4. Select the best record if any valid records were found
