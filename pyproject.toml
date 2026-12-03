@@ -69,7 +69,10 @@ classifiers = [
 Homepage = "https://github.com/libp2p/py-libp2p"
 
 [project.optional-dependencies]
-webrtc = ["aiortc>=1.15,<2.0", "aioice>=0.10.2,<0.11"]
+# cryptography 51 ships OpenSSL 4.1, which negotiates DTLS 1.3; aiortc fixed its
+# handshake in 1.17.1, but that needs aioice>=0.15.1 and the in-tree UdpMux is
+# tested against aioice 0.10.x (#1604). Drop the cap once both move together.
+webrtc = ["aiortc>=1.15,<2.0", "aioice>=0.10.2,<0.11", "cryptography<51"]
 health-demo = ["rich>=13.0"]
 
 [project.scripts]
