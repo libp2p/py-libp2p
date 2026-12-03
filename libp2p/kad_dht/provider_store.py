@@ -26,7 +26,6 @@ from libp2p.custom_types import (
 )
 from libp2p.kad_dht.utils import (
     maybe_consume_signed_record,
-    sort_peer_ids_by_distance,
 )
 from libp2p.peer.id import (
     ID,
@@ -41,14 +40,12 @@ from .common import (
     ALPHA,
     BUCKET_SIZE,
     MAX_DHT_MESSAGE_SIZE,
-    MAX_LOOKUP_CANDIDATES,
-    MAX_LOOKUP_DURATION,
-    MAX_LOOKUP_QUERIES,
     MAX_PROVIDER_KEYS,
     PROTOCOL_ID,
     QUERY_TIMEOUT,
 )
 from .events import KadDhtEvent
+from .lookup import Lookup
 from .pb.kademlia_pb2 import (
     Message,
 )
@@ -411,11 +408,11 @@ class ProviderStore:
         way as getting a value for a given key except that instead of using
         the GET_VALUE RPC message the GET_PROVIDERS RPC message is used."
 
-        The algorithm:
-        1. Start with ALPHA closest peers to the key
-        2. Query them for providers
-        3. Process closer peers from responses and add to candidate set
-        4. Continue until we have enough providers or no more progress
+        The algorithm (one iterative lookup, #1384):
+        1. Start from the closest peers to the key that we already know
+        2. Query them for providers, drawing each round at random
+        3. Follow the closer peers each response names
+        4. Stop once `count` providers are found or the lookup converges
 
         :param key: The content key to look for
         :param count: Maximum number of providers to return
@@ -444,97 +441,41 @@ class ProviderStore:
             self.host.get_event_bus().emit(event)
             return local_providers[:count]
 
-        # Get initial closest peers
-        closest_peers = list(await self.peer_routing.find_closest_peers_network(key))
-        logger.debug(
-            f"Searching {len(closest_peers)} peers for providers of {key.hex()}"
-        )
         find_start = time.monotonic()
-
-        # Iterative provider lookup
         all_providers: list[PeerInfo] = []
-        queried_peers: set[ID] = set()
-        candidate_peers = list(closest_peers)
 
-        while (
-            candidate_peers
-            and len(all_providers) < count
-            and len(queried_peers) < MAX_LOOKUP_QUERIES
-            and time.monotonic() - find_start < MAX_LOOKUP_DURATION
-        ):
-            # Take ALPHA peers from candidates
-            batch = candidate_peers[:ALPHA]
-            candidate_peers = candidate_peers[ALPHA:]
+        async def query(peer_id: ID) -> list[ID]:
+            """Send GET_PROVIDERS to one peer; return the closer peers it names."""
+            try:
+                with trio.move_on_after(QUERY_TIMEOUT):
+                    (
+                        providers,
+                        closer_peers,
+                    ) = await self._get_providers_from_peer_with_closers(peer_id, key)
+                    for provider in providers or []:
+                        self.add_provider(key, provider)
+                    all_providers.extend(providers or [])
+                    return list(closer_peers or [])
+            except trio.Cancelled:
+                logger.debug(f"Query for providers from {peer_id} cancelled")
+                raise
+            except Exception as e:
+                logger.warning(f"Failed to get providers from {peer_id}: {e}")
+            return []
 
-            # Query batch in parallel
-            batch_results: list[list[PeerInfo]] = [[] for _ in batch]
-            batch_closer: list[list[ID]] = [[] for _ in batch]
+        # One iterative lookup that sends GET_PROVIDERS (#1384), starting from
+        # the closest peers we already know and drawing each round at random
+        # like FIND_NODE. It stops once `count` providers have been found.
+        lookup = Lookup(
+            key,
+            self.peer_routing.closest_known_peers(key),
+            query,
+            local_id=self.local_peer_id,
+            done=lambda: len(all_providers) >= count,
+        )
+        await lookup.run()
+        queried_peers = lookup.queried_peers
 
-            async def get_one(
-                idx: int,
-                peer_id: ID,
-                batch_results: list[list[PeerInfo]] = batch_results,
-                batch_closer: list[list[ID]] = batch_closer,
-            ) -> None:
-                if peer_id == self.local_peer_id or peer_id in queried_peers:
-                    return
-                queried_peers.add(peer_id)
-                try:
-                    with trio.move_on_after(QUERY_TIMEOUT):
-                        (
-                            providers,
-                            closer_peers,
-                        ) = await self._get_providers_from_peer_with_closers(
-                            peer_id, key
-                        )
-                        if providers:
-                            for provider in providers:
-                                self.add_provider(key, provider)
-                            batch_results[idx] = providers
-                        if closer_peers:
-                            batch_closer[idx] = closer_peers
-                except trio.Cancelled:
-                    logger.debug(f"Query for providers from {peer_id} cancelled")
-                    raise
-                except Exception as e:
-                    logger.warning(f"Failed to get providers from {peer_id}: {e}")
-
-            async with trio.open_nursery() as nursery:
-                for idx, peer_id in enumerate(batch):
-                    nursery.start_soon(get_one, idx, peer_id)
-
-            # Collect results
-            for providers in batch_results:
-                all_providers.extend(providers)
-
-            # Add closer peers to candidates for next iteration
-            for closer in batch_closer:
-                for peer in closer:
-                    if (
-                        peer not in queried_peers
-                        and peer not in candidate_peers
-                        and peer != self.local_peer_id
-                        and len(candidate_peers) < MAX_LOOKUP_CANDIDATES
-                    ):
-                        candidate_peers.append(peer)
-
-            # Sort candidates by distance to key for next iteration
-            if candidate_peers:
-                candidate_peers = sort_peer_ids_by_distance(key, candidate_peers)
-
-            # Check if we have enough providers
-            if len(all_providers) >= count:
-                break
-
-            # If no candidates left, stop
-            if not candidate_peers:
-                break
-
-        if len(queried_peers) >= MAX_LOOKUP_QUERIES:
-            logger.debug(
-                "Provider lookup stopped at query cap (%d peers)",
-                MAX_LOOKUP_QUERIES,
-            )
         logger.debug(f"Found {len(all_providers)} providers for key {key.hex()}")
 
         event = KadDhtEvent()

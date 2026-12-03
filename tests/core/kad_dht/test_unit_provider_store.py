@@ -582,9 +582,9 @@ class TestProviderStore:
         mock_peer_routing = AsyncMock()
         store = ProviderStore(host=mock_host, peer_routing=mock_peer_routing)
 
-        # Mock network search
+        # The provider lookup starts from the closest peers we already know
         closest_peers = [ID.from_base58("QmPeer1")]
-        mock_peer_routing.find_closest_peers_network.return_value = closest_peers
+        mock_peer_routing.closest_known_peers = Mock(return_value=closest_peers)
 
         # Mock provider response (async method returns tuple of providers, closer_peers)
         remote_peer_id = ID.from_base58("QmRemote123")
@@ -601,6 +601,37 @@ class TestProviderStore:
 
             assert len(result) == 1
             assert result[0].peer_id == remote_peer_id
+
+    @pytest.mark.trio
+    async def test_find_providers_follows_closer_peers_without_find_node(self):
+        """
+        find_providers runs one GET_PROVIDERS lookup (#1384): no FIND_NODE
+        lookup first, and it reaches a provider record held by a peer it only
+        learns about from another peer's answer.
+        """
+        mock_host = Mock()
+        mock_peer_routing = AsyncMock()
+        store = ProviderStore(host=mock_host, peer_routing=mock_peer_routing)
+        start = ID.from_base58("QmPeer1")
+        holder = ID.from_base58("QmPeer2")
+        mock_peer_routing.closest_known_peers = Mock(return_value=[start])
+        provider = PeerInfo(ID.from_base58("QmRemote123"), [])
+        asked: list[ID] = []
+
+        async def get_providers(peer_id: ID, key: bytes):
+            asked.append(peer_id)
+            if peer_id == start:
+                return [], [holder]
+            return [provider], []
+
+        with patch.object(
+            store, "_get_providers_from_peer_with_closers", side_effect=get_providers
+        ):
+            result = await store.find_providers(b"test_key", count=1)
+
+        assert [p.peer_id for p in result] == [provider.peer_id]
+        assert asked == [start, holder]
+        mock_peer_routing.find_closest_peers_network.assert_not_awaited()
 
     def test_edge_case_empty_key(self):
         """Test handling of empty key."""
