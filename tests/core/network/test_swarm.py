@@ -54,6 +54,17 @@ class _FakeQUICTransport:
         self.enable_autotls = enable_autotls
 
 
+class _FakeRelayTransport:
+    def __init__(self, protocols: list[str]):
+        self._protocols = protocols
+
+    def can_dial(self, maddr):
+        return "p2p-circuit" in {p.name for p in maddr.protocols()}
+
+    def protocols(self):
+        return self._protocols
+
+
 def test_swarm_legacy_keyword_raises_typeerror():
     from unittest.mock import Mock
 
@@ -659,19 +670,88 @@ async def test_swarm_peer_id_validation(security_protocol):
 @pytest.mark.trio
 async def test_swarm_skips_unsupported_multiaddrs():
     """
-    Regression for #391: peerstore UDP/QUIC-only addresses must not dial via
+    Unsupported UDP/QUIC and relay-only addresses must not be dialled through
     TCP. TransportManager filters them and dial_peer raises SwarmException.
     """
     swarm = new_swarm()
     peer_id = ID.from_pubkey(generate_new_ed25519_identity().public_key)
+    relay_peer_id = ID.from_pubkey(generate_new_ed25519_identity().public_key)
     unsupported = [
         Multiaddr("/ip4/127.0.0.1/udp/9090"),
         Multiaddr("/ip4/127.0.0.1/udp/9090/quic"),
+        Multiaddr(
+            f"/dns4/relay.example/tcp/443/tls/ws/p2p/{relay_peer_id}"
+            f"/p2p-circuit/webrtc/p2p/{peer_id}"
+        ),
     ]
     swarm.peerstore.add_addrs(peer_id, unsupported, ttl=3600)
 
     with pytest.raises(SwarmException, match="No supported transport"):
         await swarm.dial_peer(peer_id)
+
+
+@pytest.mark.parametrize("protocols", [["webrtc"], ["p2p-circuit"]])
+@pytest.mark.trio
+async def test_swarm_allows_relay_address_when_transport_is_registered(
+    monkeypatch, protocols
+):
+    """A registered relay-capable transport makes a circuit address dialable."""
+    swarm = new_swarm()
+    peer_id = ID.from_pubkey(generate_new_ed25519_identity().public_key)
+    relay_id = ID.from_pubkey(generate_new_ed25519_identity().public_key)
+    relay_addr = Multiaddr(
+        f"/dns4/relay.example/tcp/443/tls/ws/p2p/{relay_id}"
+        f"/p2p-circuit/webrtc/p2p/{peer_id}"
+    )
+    swarm.peerstore.add_addrs(peer_id, [relay_addr], ttl=3600)
+
+    swarm.transport_manager.add_transport(_FakeRelayTransport(protocols))
+    attempted = []
+
+    async def dial_with_retry(addr, target_peer_id, source=None):
+        attempted.append(addr)
+        return object()
+
+    monkeypatch.setattr(swarm, "_dial_with_retry", dial_with_retry)
+
+    try:
+        connections = await swarm.dial_peer(peer_id)
+        assert len(connections) == 1
+        assert attempted == [relay_addr]
+    finally:
+        await swarm.close()
+
+
+@pytest.mark.trio
+async def test_swarm_keeps_relay_addresses_behind_direct_addresses(monkeypatch):
+    """The inner WebRTC protocol must not make a relayed address look direct."""
+    swarm = new_swarm()
+    peer_id = ID.from_pubkey(generate_new_ed25519_identity().public_key)
+    relay_id = ID.from_pubkey(generate_new_ed25519_identity().public_key)
+    relay_addr = Multiaddr(
+        f"/dns4/relay.example/tcp/443/tls/ws/p2p/{relay_id}"
+        f"/p2p-circuit/webrtc/p2p/{peer_id}"
+    )
+    direct_addr = Multiaddr(f"/ip4/8.8.8.8/tcp/4001/p2p/{peer_id}")
+    # Deliberately put the relay first: priority sorting must still put direct
+    # addresses ahead of a circuit address whose protocols include ``webrtc``.
+    swarm.peerstore.add_addrs(peer_id, [relay_addr, direct_addr], ttl=3600)
+
+    swarm.transport_manager.add_transport(_FakeRelayTransport(["webrtc"]))
+    attempted = []
+
+    async def dial_with_retry(addr, target_peer_id, source=None):
+        attempted.append(addr)
+        return object()
+
+    monkeypatch.setattr(swarm, "_dial_with_retry", dial_with_retry)
+
+    try:
+        connections = await swarm.dial_peer(peer_id)
+        assert len(connections) == 1
+        assert attempted == [direct_addr]
+    finally:
+        await swarm.close()
 
 
 @pytest.mark.trio
