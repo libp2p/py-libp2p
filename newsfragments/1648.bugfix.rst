@@ -1,0 +1,3 @@
+Fixed ``MerkleDag.add_stream()`` so short reads preserve fixed-size chunk
+boundaries and produce the same root CID as ``add_bytes()`` for the same
+data and chunk size.

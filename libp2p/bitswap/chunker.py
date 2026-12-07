@@ -88,19 +88,18 @@ def chunk_stream(
     stream: io.IOBase, chunk_size: int = DEFAULT_CHUNK_SIZE
 ) -> Iterator[bytes]:
     """
-    Stream chunks from any readable io.IOBase object.
+    Stream fixed-size chunks from a blocking binary stream.
 
-    Memory efficient — reads one chunk at a time without loading the
-    entire content into memory. Works with any Python stream:
-    open() file handles, BytesIO, GzipFile, BZ2File, network sockets,
-    or any object that implements io.IOBase.read().
+    Accumulates short reads one chunk at a time without loading the entire
+    stream into memory.
 
     Args:
-        stream: Any readable io.IOBase (open(), BytesIO, GzipFile, etc.)
+        stream: A readable binary stream (file handle, BytesIO, GzipFile, etc.)
         chunk_size: Size of each chunk in bytes
 
     Yields:
-        Chunks of up to chunk_size bytes. The final chunk may be smaller.
+        Chunks of exactly chunk_size bytes, except for a possible final
+        partial chunk at EOF.
 
     Example:
         >>> import io
@@ -123,7 +122,16 @@ def chunk_stream(
     while True:
         chunk = stream.read(chunk_size)
         if not chunk:
-            break
+            return
+        if len(chunk) < chunk_size:
+            buffer = bytearray(chunk)
+            while len(buffer) < chunk_size:
+                part = stream.read(chunk_size - len(buffer))
+                if not part:
+                    yield bytes(buffer)
+                    return
+                buffer.extend(part)
+            chunk = bytes(buffer)
         yield chunk
 
 

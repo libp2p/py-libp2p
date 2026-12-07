@@ -17,6 +17,15 @@ from libp2p.bitswap.chunker import DEFAULT_CHUNK_SIZE, chunk_stream
 from libp2p.bitswap.cid import cid_to_text
 
 
+class ShortReadBytesIO(io.BytesIO):
+    """Simulate a binary stream that returns at most three bytes per read."""
+
+    def read(self, size=-1):
+        if size < 0:
+            return super().read(size)
+        return super().read(min(size, 3))
+
+
 def ok(label):
     print(f"  OK  {label}")
 
@@ -83,6 +92,13 @@ def test_chunk_stream_matches_chunk_bytes():
     ok(f"chunk_stream == chunk_bytes for {len(data)} bytes of random data")
 
 
+def test_chunk_stream_short_reads():
+    with ShortReadBytesIO(b"ABCDEFGHIJK") as stream:
+        chunks = list(chunk_stream(stream, chunk_size=4))
+
+    assert chunks == [b"ABCD", b"EFGH", b"IJK"]
+
+
 # ── 2. MerkleDag.add_stream ───────────────────────────────────────────────────
 
 
@@ -115,6 +131,29 @@ async def test_add_stream_bytesio():
         f"  add_stream: {cid_to_text(cid_stream)}"
     )
     ok(f"add_stream CID == add_bytes CID: {cid_to_text(cid_stream)[:30]}...")
+
+
+async def test_add_stream_short_reads():
+    from unittest.mock import AsyncMock, MagicMock
+
+    from libp2p.bitswap.client import BitswapClient
+    from libp2p.bitswap.dag import MerkleDag
+
+    mock = MagicMock(spec=BitswapClient)
+    mock.block_store = MemoryBlockStore()
+    mock.add_block = AsyncMock()
+
+    dag = MerkleDag(mock)
+    data = b"ABCDEFGHIJK"
+    chunk_size = 4
+
+    cid_bytes = await dag.add_bytes(data, chunk_size=chunk_size)
+    with ShortReadBytesIO(data) as stream:
+        cid_stream = await dag.add_stream(stream, chunk_size=chunk_size)
+
+    assert cid_stream == cid_bytes, (
+        f"add_stream: {cid_to_text(cid_stream)}, add_bytes: {cid_to_text(cid_bytes)}"
+    )
 
 
 async def test_add_stream_empty():
@@ -266,9 +305,11 @@ async def main():
     test_chunk_stream_file_handle()
     test_chunk_stream_gzip()
     test_chunk_stream_matches_chunk_bytes()
+    test_chunk_stream_short_reads()
 
     # async tests
     await test_add_stream_bytesio()
+    await test_add_stream_short_reads()
     await test_add_stream_empty()
     await test_add_stream_single_chunk()
     await test_add_stream_gzip()
