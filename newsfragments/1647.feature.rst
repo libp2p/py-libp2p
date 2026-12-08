@@ -1,0 +1,1 @@
+Added experimental ML-DSA (FIPS 204) peer identities using the ``PKIX`` and ``PKCS8`` key types from libp2p/specs#711: key encoding, peer IDs, and use in the Noise handshake and signed peer records.

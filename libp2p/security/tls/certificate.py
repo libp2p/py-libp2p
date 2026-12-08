@@ -61,7 +61,8 @@ def encode_signed_key(public_key_bytes: bytes, signature: bytes) -> bytes:
 
     # Reasonable size limits to prevent DoS
     MAX_KEY_SIZE = 1024 * 10  # 10KB
-    MAX_SIG_SIZE = 1024 * 2  # 2KB
+    # 5KB: an ML-DSA-87 signature, the largest supported, is 4,627 bytes
+    MAX_SIG_SIZE = 1024 * 5
 
     if len(public_key_bytes) > MAX_KEY_SIZE:
         raise ValueError(f"public_key_bytes too large (max {MAX_KEY_SIZE} bytes)")

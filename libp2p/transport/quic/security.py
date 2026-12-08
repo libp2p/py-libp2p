@@ -405,6 +405,12 @@ class LibP2PExtensionHandler:
         elif key_type_name in ["ECDSA", "ECC_P256"]:
             return LibP2PExtensionHandler._extract_ecdsa_signature(signature_data)
 
+        elif key_type_name == "PKIX":
+            # An ML-DSA signature is raw bytes of a fixed length. It may start
+            # with 0x30 by chance, so it must not go through the DER guessing
+            # of the generic extraction.
+            return signature_data
+
         else:
             logger.debug(
                 f"⚠️  Unknown key type {key_type_name}, using generic extraction"

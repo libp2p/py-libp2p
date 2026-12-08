@@ -2,6 +2,7 @@ import multihash
 
 from libp2p.crypto.ed25519 import Ed25519PublicKey
 from libp2p.crypto.keys import PublicKey
+from libp2p.crypto.mldsa import MLDSAPublicKey
 from libp2p.crypto.pb import crypto_pb2
 from libp2p.crypto.rsa import RSAPublicKey
 from libp2p.crypto.secp256k1 import Secp256k1PublicKey
@@ -95,6 +96,7 @@ def unmarshal_public_key(data: bytes) -> PublicKey:
         - RSA
         - Ed25519
         - Secp256k1
+        - PKIX (ML-DSA)
 
     """
     proto_key = crypto_pb2.PublicKey.FromString(data)
@@ -107,5 +109,7 @@ def unmarshal_public_key(data: bytes) -> PublicKey:
         return Ed25519PublicKey.from_bytes(key_data)
     elif key_type == crypto_pb2.KeyType.Secp256k1:
         return Secp256k1PublicKey.from_bytes(key_data)
+    elif key_type == crypto_pb2.KeyType.PKIX:
+        return MLDSAPublicKey.from_bytes(key_data)
     else:
         raise ValueError(f"Unsupported key type: {key_type}")

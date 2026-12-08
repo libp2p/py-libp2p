@@ -1,5 +1,6 @@
 from libp2p.crypto.ed25519 import Ed25519PublicKey
 from libp2p.crypto.keys import PrivateKey, PublicKey
+from libp2p.crypto.mldsa import MLDSAPublicKey
 from libp2p.crypto.pb import crypto_pb2
 from libp2p.crypto.rsa import RSAPublicKey
 from libp2p.crypto.secp256k1 import Secp256k1PublicKey
@@ -28,6 +29,8 @@ def _unmarshal_public_key(data: bytes) -> PublicKey:
         return Ed25519PublicKey.from_bytes(key_data)
     elif key_type == crypto_pb2.KeyType.Secp256k1:
         return Secp256k1PublicKey.from_bytes(key_data)
+    elif key_type == crypto_pb2.KeyType.PKIX:
+        return MLDSAPublicKey.from_bytes(key_data)
     else:
         raise ValueError(f"Unsupported key type: {key_type}")
 
@@ -65,7 +68,7 @@ def verify_record(
     Verify a signed DHT record.
 
     Supports all key types that libp2p serialises in a protobuf PublicKey
-    envelope (Ed25519, RSA, Secp256k1).  The author field is treated as a
+    envelope (Ed25519, RSA, Secp256k1, ML-DSA).  The author field is treated as a
     serialised ``crypto_pb2.PublicKey`` message and dispatched through
     ``unmarshal_public_key`` so that non-Ed25519 peers are not silently
     rejected.

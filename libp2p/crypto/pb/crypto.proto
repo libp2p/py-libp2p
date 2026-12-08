@@ -9,6 +9,9 @@ enum KeyType {
   ECDSA = 3;
   ECC_P256 = 4;
   X25519 = 5;
+  // generic containers (libp2p/specs#711, not final)
+  PKIX = 0x40;
+  PKCS8 = 0x41;
 }
 
 message PublicKey {

@@ -3,32 +3,35 @@
 isort:skip_file
 """
 
-import builtins
-import google.protobuf.descriptor
-import google.protobuf.internal.enum_type_wrapper
-import google.protobuf.message
+from google.protobuf import descriptor as _descriptor
+from google.protobuf import message as _message
+from google.protobuf.internal import enum_type_wrapper as _enum_type_wrapper
+import builtins as _builtins
 import sys
-import typing
+import typing as _typing
 
-if sys.version_info >= (3, 10):
-    import typing as typing_extensions
+if sys.version_info >= (3, 11):
+    from typing import TypeAlias as _TypeAlias, Never as _Never
 else:
-    import typing_extensions
+    from typing_extensions import TypeAlias as _TypeAlias, Never as _Never
 
-DESCRIPTOR: google.protobuf.descriptor.FileDescriptor
+DESCRIPTOR: _descriptor.FileDescriptor
 
 class _KeyType:
-    ValueType = typing.NewType("ValueType", builtins.int)
-    V: typing_extensions.TypeAlias = ValueType
+    ValueType = _typing.NewType("ValueType", _builtins.int)
+    V: _TypeAlias = ValueType  # noqa: Y015
 
-class _KeyTypeEnumTypeWrapper(google.protobuf.internal.enum_type_wrapper._EnumTypeWrapper[_KeyType.ValueType], builtins.type):
-    DESCRIPTOR: google.protobuf.descriptor.EnumDescriptor
+class _KeyTypeEnumTypeWrapper(_enum_type_wrapper._EnumTypeWrapper[_KeyType.ValueType], _builtins.type):
+    DESCRIPTOR: _descriptor.EnumDescriptor
     RSA: _KeyType.ValueType  # 0
     Ed25519: _KeyType.ValueType  # 1
     Secp256k1: _KeyType.ValueType  # 2
     ECDSA: _KeyType.ValueType  # 3
     ECC_P256: _KeyType.ValueType  # 4
     X25519: _KeyType.ValueType  # 5
+    PKIX: _KeyType.ValueType  # 64
+    """generic containers (libp2p/specs#711, not final)"""
+    PKCS8: _KeyType.ValueType  # 65
 
 class KeyType(_KeyType, metaclass=_KeyTypeEnumTypeWrapper): ...
 
@@ -38,42 +41,51 @@ Secp256k1: KeyType.ValueType  # 2
 ECDSA: KeyType.ValueType  # 3
 ECC_P256: KeyType.ValueType  # 4
 X25519: KeyType.ValueType  # 5
-global___KeyType = KeyType
+PKIX: KeyType.ValueType  # 64
+"""generic containers (libp2p/specs#711, not final)"""
+PKCS8: KeyType.ValueType  # 65
+Global___KeyType: _TypeAlias = KeyType  # noqa: Y015
 
-@typing.final
-class PublicKey(google.protobuf.message.Message):
-    DESCRIPTOR: google.protobuf.descriptor.Descriptor
+@_typing.final
+class PublicKey(_message.Message):
+    DESCRIPTOR: _descriptor.Descriptor
 
-    KEY_TYPE_FIELD_NUMBER: builtins.int
-    DATA_FIELD_NUMBER: builtins.int
-    key_type: global___KeyType.ValueType
-    data: builtins.bytes
+    KEY_TYPE_FIELD_NUMBER: _builtins.int
+    DATA_FIELD_NUMBER: _builtins.int
+    key_type: Global___KeyType.ValueType
+    data: _builtins.bytes
     def __init__(
         self,
         *,
-        key_type: global___KeyType.ValueType | None = ...,
-        data: builtins.bytes | None = ...,
+        key_type: Global___KeyType.ValueType | None = ...,
+        data: _builtins.bytes | None = ...,
     ) -> None: ...
-    def HasField(self, field_name: typing.Literal["data", b"data", "key_type", b"key_type"]) -> builtins.bool: ...
-    def ClearField(self, field_name: typing.Literal["data", b"data", "key_type", b"key_type"]) -> None: ...
+    _HasFieldArgType: _TypeAlias = _typing.Literal["data", b"data", "key_type", b"key_type"]  # noqa: Y015
+    def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["data", b"data", "key_type", b"key_type"]  # noqa: Y015
+    def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
+    def WhichOneof(self, oneof_group: _Never) -> None: ...
 
-global___PublicKey = PublicKey
+Global___PublicKey: _TypeAlias = PublicKey  # noqa: Y015
 
-@typing.final
-class PrivateKey(google.protobuf.message.Message):
-    DESCRIPTOR: google.protobuf.descriptor.Descriptor
+@_typing.final
+class PrivateKey(_message.Message):
+    DESCRIPTOR: _descriptor.Descriptor
 
-    KEY_TYPE_FIELD_NUMBER: builtins.int
-    DATA_FIELD_NUMBER: builtins.int
-    key_type: global___KeyType.ValueType
-    data: builtins.bytes
+    KEY_TYPE_FIELD_NUMBER: _builtins.int
+    DATA_FIELD_NUMBER: _builtins.int
+    key_type: Global___KeyType.ValueType
+    data: _builtins.bytes
     def __init__(
         self,
         *,
-        key_type: global___KeyType.ValueType | None = ...,
-        data: builtins.bytes | None = ...,
+        key_type: Global___KeyType.ValueType | None = ...,
+        data: _builtins.bytes | None = ...,
     ) -> None: ...
-    def HasField(self, field_name: typing.Literal["data", b"data", "key_type", b"key_type"]) -> builtins.bool: ...
-    def ClearField(self, field_name: typing.Literal["data", b"data", "key_type", b"key_type"]) -> None: ...
+    _HasFieldArgType: _TypeAlias = _typing.Literal["data", b"data", "key_type", b"key_type"]  # noqa: Y015
+    def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["data", b"data", "key_type", b"key_type"]  # noqa: Y015
+    def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
+    def WhichOneof(self, oneof_group: _Never) -> None: ...
 
-global___PrivateKey = PrivateKey
+Global___PrivateKey: _TypeAlias = PrivateKey  # noqa: Y015
