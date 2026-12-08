@@ -5,7 +5,8 @@ from multicodec import Code, get_prefix
 from multicodec.code_table import LIBP2P_PEER_RECORD
 
 from libp2p.crypto.ed25519 import Ed25519PublicKey
-from libp2p.crypto.keys import PrivateKey, PublicKey
+from libp2p.crypto.keys import KeyType, PrivateKey, PublicKey
+from libp2p.crypto.mldsa import MLDSAPublicKey
 from libp2p.crypto.rsa import RSAPublicKey
 from libp2p.crypto.secp256k1 import Secp256k1PublicKey
 import libp2p.peer.pb.crypto_pb2 as cryto_pb
@@ -211,6 +212,9 @@ def pub_key_from_protobuf(pb_key: cryto_pb.PublicKey) -> PublicKey:
         return RSAPublicKey.from_bytes(pb_key.Data)
     elif pb_key.Type == cryto_pb.KeyType.Secp256k1:
         return Secp256k1PublicKey.from_bytes(pb_key.Data)
+    # the peer-record copy of the key proto has no PKIX entry, so compare numbers
+    elif int(pb_key.Type) == int(KeyType.PKIX.value):
+        return MLDSAPublicKey.from_bytes(pb_key.Data)
     # libp2p.crypto.ecdsa not implemented
     else:
         raise ValueError(f"Unknown key type: {pb_key.Type}")

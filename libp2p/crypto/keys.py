@@ -29,6 +29,9 @@ class KeyType(Enum):
     ECC_P256 = crypto_pb2.KeyType.ECC_P256
     # X25519 is added for Noise protocol
     X25519 = cast(crypto_pb2.KeyType.ValueType, 5)
+    # Generic containers: a DER SubjectPublicKeyInfo and a DER OneAsymmetricKey
+    PKIX = crypto_pb2.KeyType.PKIX
+    PKCS8 = crypto_pb2.KeyType.PKCS8
 
 
 class Key(ABC):
