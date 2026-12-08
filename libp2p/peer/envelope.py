@@ -200,7 +200,7 @@ def pub_key_from_protobuf(pb_key: cryto_pb.PublicKey) -> PublicKey:
     """
     Parse a protobuf PublicKey message into a native libp2p PublicKey.
 
-    Supports Ed25519, RSA, and Secp256k1 key types.
+    Supports Ed25519, RSA, Secp256k1 and PKIX (ML-DSA) key types.
 
     :param pb_key: Protobuf representation of a public key.
     :return: Parsed PublicKey object.
