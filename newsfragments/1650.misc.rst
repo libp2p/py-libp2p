@@ -1,0 +1,1 @@
+Bump transitive ``ws`` and ``viem`` in the Synapse sidecar example lockfile (includes a ws DoS fix).
