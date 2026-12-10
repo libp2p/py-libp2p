@@ -21,11 +21,6 @@ MAX_PROVIDERS_PER_MSG = 20  # Max provider records per ADD_PROVIDER message
 MAX_VALUE_STORE_SIZE = 50000  # Max entries in value store
 MAX_PROVIDER_KEYS = 2000  # Max unique content keys in provider store to bound RAM
 
-# New closer peers one lookup round accepts (lookup.Lookup). Every answer adds
-# candidates, so without a cap one oversized response could grow the set, and
-# the work to dedupe it, without limit.
-MAX_LOOKUP_CANDIDATES = 512
-
 TTL = DEFAULT_TTL = 24 * 60 * 60  # 24 hours in seconds
 
 # Cap on varint-prefixed DHT RPC payloads. Reject larger claimed lengths before
