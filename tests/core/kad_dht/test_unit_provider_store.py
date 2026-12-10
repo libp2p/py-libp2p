@@ -634,6 +634,48 @@ class TestProviderStore:
         mock_peer_routing.find_closest_peers_network.assert_not_awaited()
 
     @pytest.mark.trio
+    async def test_get_providers_stores_closer_peer_addresses(self, monkeypatch):
+        """
+        The lookup dials the closer peers a GET_PROVIDERS answer names, so their
+        addresses go into the peerstore, as GET_VALUE answers do (#1384).
+        """
+        from libp2p.kad_dht.pb.kademlia_pb2 import Message
+        import libp2p.kad_dht.provider_store as ps_module
+
+        closer = ID.from_base58("QmPeer2")
+        addr = Multiaddr("/ip4/8.8.8.8/tcp/4001")
+        resp = Message()
+        resp.type = Message.MessageType.GET_PROVIDERS
+        entry = resp.closerPeers.add()
+        entry.id = closer.to_bytes()
+        entry.addrs.append(addr.to_bytes())
+
+        async def read_response(*args, **kwargs):
+            return resp.SerializeToString()
+
+        monkeypatch.setattr(
+            ps_module, "read_varint_prefixed_bytes_limited", read_response
+        )
+        monkeypatch.setattr(
+            ps_module, "env_to_send_in_RPC", Mock(return_value=(b"", None))
+        )
+        stream = Mock()
+        stream.write = AsyncMock()
+        stream.close = AsyncMock()
+        host = Mock()
+        host.new_stream = AsyncMock(return_value=stream)
+        peerstore = Mock()
+        host.get_peerstore.return_value = peerstore
+        store = ProviderStore(host=host, peer_routing=AsyncMock())
+
+        _, closer_peers = await store._get_providers_from_peer_with_closers(
+            ID.from_base58("QmPeer1"), b"key"
+        )
+
+        assert closer_peers == [closer]
+        peerstore.add_addrs.assert_called_once_with(closer, [addr], 600)
+
+    @pytest.mark.trio
     async def test_find_providers_duplicates_do_not_end_the_lookup(self):
         """
         One peer repeating the same provider must not satisfy ``count`` and

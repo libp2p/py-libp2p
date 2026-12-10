@@ -34,6 +34,7 @@ from libp2p.peer.peerinfo import (
     PeerInfo,
 )
 from libp2p.peer.peerstore import env_to_send_in_RPC
+from libp2p.utils.address_validation import is_public_or_dns_address
 from libp2p.utils.varint import read_varint_prefixed_bytes_limited
 
 from .common import (
@@ -583,6 +584,18 @@ class ProviderStore:
                         closer_id = ID(peer_proto.id)
                         if closer_id != self.local_peer_id:
                             closer_peers.append(closer_id)
+                            # The lookup dials this peer next, so keep its
+                            # addresses, as GET_VALUE answers do.
+                            if peer_proto.addrs:
+                                addrs = [Multiaddr(a) for a in peer_proto.addrs]
+                                public_addrs = [
+                                    a for a in addrs if is_public_or_dns_address(a)
+                                ]
+                                if public_addrs:
+                                    addrs = public_addrs
+                                self.host.get_peerstore().add_addrs(
+                                    closer_id, addrs, 600
+                                )
                     except Exception:
                         pass
 
