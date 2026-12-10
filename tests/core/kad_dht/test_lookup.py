@@ -12,7 +12,7 @@ import pytest
 import trio
 
 from libp2p.crypto.ed25519 import create_new_key_pair
-from libp2p.kad_dht.common import ALPHA, BETA, MAX_LOOKUP_CANDIDATES
+from libp2p.kad_dht.common import ALPHA, BETA, BUCKET_SIZE
 from libp2p.kad_dht.lookup import Lookup
 from libp2p.kad_dht.utils import sort_peer_ids_by_distance
 from libp2p.peer.id import ID
@@ -51,13 +51,13 @@ async def test_collect_treats_a_failed_query_as_empty() -> None:
 
 
 @pytest.mark.trio
-async def test_collect_caps_new_peers_per_round() -> None:
+async def test_collect_takes_at_most_k_peers_from_one_answer() -> None:
     """
-    One answer naming a huge number of peers cannot grow a round's candidates
-    past MAX_LOOKUP_CANDIDATES, and repeats are still dropped.
+    A peer that answers with far more than k closer peers adds only k, and
+    repeats are still dropped.
     """
     (me,) = _peers(1)
-    flood = [ID(i.to_bytes(4, "big")) for i in range(3 * MAX_LOOKUP_CANDIDATES)]
+    flood = [ID(i.to_bytes(4, "big")) for i in range(3 * BUCKET_SIZE)]
 
     async def query(peer: ID) -> list[ID]:
         return flood + flood
@@ -66,8 +66,26 @@ async def test_collect_caps_new_peers_per_round() -> None:
     new_peers: list[ID] = []
     await lookup._collect(me, new_peers)
 
-    assert len(new_peers) == MAX_LOOKUP_CANDIDATES
-    assert len(set(new_peers)) == len(new_peers)
+    assert new_peers == flood[:BUCKET_SIZE]
+
+
+@pytest.mark.trio
+async def test_one_flooding_peer_does_not_crowd_out_another_answer() -> None:
+    """The cap is per answer, so a flood cannot starve honest answers (#1384)."""
+    me, flooder, honest = _peers(3)
+    flood = [ID(i.to_bytes(4, "big")) for i in range(100 * BUCKET_SIZE)]
+    honest_answer = _peers(5)
+
+    async def query(peer: ID) -> list[ID]:
+        return flood if peer == flooder else honest_answer
+
+    lookup = Lookup(TARGET, [flooder, honest], query, local_id=me)
+    new_peers: list[ID] = []
+    await lookup._collect(flooder, new_peers)
+    await lookup._collect(honest, new_peers)
+
+    assert set(honest_answer) <= set(new_peers)
+    assert len(new_peers) == BUCKET_SIZE + len(honest_answer)
 
 
 @pytest.mark.trio

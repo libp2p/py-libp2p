@@ -3,7 +3,7 @@ Iterative Kademlia lookup, independent of the RPC each step sends.
 
 ``PeerRouting.find_closest_peers_network`` drives it with FIND_NODE,
 ``KadDHT.get_value`` with GET_VALUE and ``ProviderStore.find_providers`` with
-GET_PROVIDERS (#1384). The engine owns the candidate set and its cap, the
+GET_PROVIDERS (#1384). The engine owns the candidate set, a per-answer cap, the
 per-round random draw (#1544), the ``ALPHA`` query window, the ``BETA``
 termination gate, ``MAX_PEER_LOOKUP_ROUNDS``, the lookup deadline and the
 optional ``done()`` early stop.
@@ -17,7 +17,7 @@ import trio
 
 from libp2p.peer.id import ID
 
-from .common import ALPHA, BETA, BUCKET_SIZE, MAX_LOOKUP_CANDIDATES
+from .common import ALPHA, BETA, BUCKET_SIZE
 from .utils import sort_peer_ids_by_distance
 
 logger = logging.getLogger(__name__)
@@ -73,9 +73,10 @@ class Lookup:
         """
         Query one peer and add its unseen answers to ``new_peers``.
 
-        A round keeps at most MAX_LOOKUP_CANDIDATES new peers, so one oversized
-        answer cannot grow the candidates, or the work to dedupe them, without
-        bound.
+        Each answer adds at most ``BUCKET_SIZE`` (k) new peers, the most a
+        well-behaved peer returns. The cap is per answer, so one oversized
+        answer cannot crowd out the others in its round, and the work to
+        dedupe stays bounded.
         """
         try:
             result = await self.query(peer)
@@ -85,7 +86,7 @@ class Lookup:
         seen = set(new_peers)
         added = 0
         for peer_id in result:
-            if len(new_peers) >= MAX_LOOKUP_CANDIDATES:
+            if added >= BUCKET_SIZE:
                 break
             if peer_id not in seen:
                 seen.add(peer_id)
