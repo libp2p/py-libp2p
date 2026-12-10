@@ -247,10 +247,12 @@ class TestGetValueSlidingWindow:
     """Call KadDHT.get_value() with mixed-latency mocked peers."""
 
     @pytest.mark.trio
-    async def test_get_value_sliding_window_no_idle(self):
+    async def test_get_value_queries_one_round_concurrently(self):
         """
-        With 5 peers and one slow peer, peer 3 should start before
-        slow peer 2 finishes.
+        5 peers fit in one round (ALPHA is 10), so they are all queried at
+        once: peer 3 starts before slow peer 2 finishes. get_value runs on the
+        round-based lookup engine (#1384), so this is not a sliding window
+        across rounds.
         """
         dht = _make_dht()
         peers = [_make_peer_id(f"peer{i}") for i in range(5)]
