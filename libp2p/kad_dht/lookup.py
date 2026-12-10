@@ -1,10 +1,12 @@
 """
 Iterative Kademlia lookup, independent of the RPC each step sends.
 
-``PeerRouting.find_closest_peers_network`` drives it with FIND_NODE. The
-engine owns the candidate set, the per-round random draw (#1544), the ``ALPHA``
-query window, the ``BETA`` termination gate, ``MAX_PEER_LOOKUP_ROUNDS`` and the
-lookup deadline, so other lookups can reuse them (#1384).
+``PeerRouting.find_closest_peers_network`` drives it with FIND_NODE,
+``KadDHT.get_value`` with GET_VALUE and ``ProviderStore.find_providers`` with
+GET_PROVIDERS (#1384). The engine owns the candidate set and its cap, the
+per-round random draw (#1544), the ``ALPHA`` query window, the ``BETA``
+termination gate, ``MAX_PEER_LOOKUP_ROUNDS``, the lookup deadline and the
+optional ``done()`` early stop.
 """
 
 from collections.abc import Awaitable, Callable
@@ -108,14 +110,13 @@ class Lookup:
             logger.debug("No local peers available for network lookup")
             return []
 
-        # Iterative lookup using a semaphore-based sliding window.
-        # Instead of lock-step batches (start ALPHA, wait for ALL, repeat),
-        # we keep up to ALPHA queries in flight at all times. When one finishes,
-        # the next candidate starts immediately — no idle slots.
+        # Iterative lookup in rounds. Each round queries up to ALPHA candidates
+        # concurrently and waits for all of them, so a slow peer holds its
+        # round until it answers or the caller's per-query timeout fires. The
+        # deadline below is checked between rounds.
         #
-        # Each round still picks a bounded set of candidates (up to `count`)
-        # so that Kademlia's iterative refinement is preserved: after each
-        # round we re-sort and may discover closer peers for the next round.
+        # After each round we re-sort with the newly discovered peers, which
+        # keeps Kademlia's iterative refinement.
         sem = trio.Semaphore(ALPHA)
         new_peers: list[ID] = []
         round_scope: list[trio.CancelScope] = []
