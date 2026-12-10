@@ -1,0 +1,1 @@
+Capped ``cryptography`` below 51 in the ``webrtc`` extra. ``cryptography`` 51 bundles OpenSSL 4.1, which negotiates DTLS 1.3, and WebRTC handshakes with aiortc 1.15 no longer completed.
