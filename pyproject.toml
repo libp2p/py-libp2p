@@ -114,6 +114,7 @@ dev = [
     # setup (uv sync --group dev / setup_dev) can run those tests and demos.
     "aiortc>=1.15,<2.0",
     "aioice>=0.10.2,<0.11",
+    "cryptography<51",
     "rich>=13.0",
     "ipython",
     "mypy>=1.15.0",
