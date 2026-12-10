@@ -15,7 +15,7 @@ import trio
 
 from libp2p.peer.id import ID
 
-from .common import ALPHA, BETA, BUCKET_SIZE
+from .common import ALPHA, BETA, BUCKET_SIZE, MAX_LOOKUP_CANDIDATES
 from .utils import sort_peer_ids_by_distance
 
 logger = logging.getLogger(__name__)
@@ -68,21 +68,33 @@ class Lookup:
         return self.done is not None and self.done()
 
     async def _collect(self, peer: ID, new_peers: list[ID]) -> None:
-        """Query one peer and add its unseen answers to ``new_peers``."""
+        """
+        Query one peer and add its unseen answers to ``new_peers``.
+
+        A round keeps at most MAX_LOOKUP_CANDIDATES new peers, so one oversized
+        answer cannot grow the candidates, or the work to dedupe them, without
+        bound.
+        """
         try:
             result = await self.query(peer)
-            # Add deduplication to prevent duplicate peers
-            for peer_id in result:
-                if peer_id not in new_peers:
-                    new_peers.append(peer_id)
-            logger.debug(
-                "Queried peer %s for closest peers, got %d results (%d unique)",
-                peer,
-                len(result),
-                len([p for p in result if p not in new_peers[: -len(result)]]),
-            )
         except Exception as e:
             logger.debug(f"Query to peer {peer} failed: {e}")
+            return
+        seen = set(new_peers)
+        added = 0
+        for peer_id in result:
+            if len(new_peers) >= MAX_LOOKUP_CANDIDATES:
+                break
+            if peer_id not in seen:
+                seen.add(peer_id)
+                new_peers.append(peer_id)
+                added += 1
+        logger.debug(
+            "Queried peer %s for closest peers, got %d results (%d new)",
+            peer,
+            len(result),
+            added,
+        )
 
     async def run(self) -> list[ID]:
         """Run the lookup and return the closest peers found, closest first."""
