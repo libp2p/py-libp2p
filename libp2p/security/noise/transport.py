@@ -35,7 +35,16 @@ PROTOCOL_ID = TProtocol("/noise")
 
 
 class Transport(ISecureTransport):
-    """Enhanced Noise transport with advanced features support."""
+    """
+    Enhanced Noise transport with advanced features support.
+
+    On a connection secured by this transport,
+    ``ISecureConn.get_remote_public_key()`` returns the remote peer's
+    authenticated Noise static public key (an X25519 key; ``to_bytes()`` is
+    the raw 32-byte encoding), not the remote libp2p identity key. Use
+    ``get_remote_peer()`` for the remote identity. This is part of the public
+    API: see :meth:`libp2p.abc.AbstractSecureConn.get_remote_public_key`.
+    """
 
     libp2p_privkey: PrivateKey
     noise_privkey: PrivateKey
