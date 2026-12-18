@@ -1,0 +1,1 @@
+Documented what ``ISecureConn.get_remote_public_key()`` returns on each security transport. With Noise XX it is the authenticated remote Noise static key (raw 32-byte X25519), and changing that is treated as a breaking change. With TLS, SECIO and plaintext it is the remote identity key. Added regression tests for the Noise behaviour.
