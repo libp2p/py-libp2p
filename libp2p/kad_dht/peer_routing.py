@@ -169,6 +169,27 @@ class PeerRouting(IPeerRouting):
             Closest peer IDs
 
         """
+
+        async def query(peer: ID) -> list[ID]:
+            return await self._query_peer_for_closest(peer, target_key)
+
+        return await Lookup(
+            target_key,
+            self.closest_known_peers(target_key, count),
+            query,
+            local_id=self.host.get_id(),
+            count=count,
+        ).run()
+
+    def closest_known_peers(self, target_key: bytes, count: int = 20) -> list[ID]:
+        """
+        Return the peers a lookup for ``target_key`` starts from, without
+        querying the network.
+
+        The routing table's closest peers, topped up with connected peers and
+        then peerstore peers when the table holds fewer than
+        MIN_PEERS_THRESHOLD.
+        """
         # Start with closest peers from our routing table
         closest_peers = self.routing_table.find_local_closest_peers(target_key, count)
         logger.debug("Local closest peers: %d found", len(closest_peers))
@@ -213,16 +234,7 @@ class PeerRouting(IPeerRouting):
                 target_key, list(dict.fromkeys(closest_peers))
             )[:count]
 
-        async def query(peer: ID) -> list[ID]:
-            return await self._query_peer_for_closest(peer, target_key)
-
-        return await Lookup(
-            target_key,
-            closest_peers,
-            query,
-            local_id=self.host.get_id(),
-            count=count,
-        ).run()
+        return closest_peers
 
     async def _query_peer_for_closest(self, peer: ID, target_key: bytes) -> list[ID]:
         """
