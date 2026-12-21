@@ -1,0 +1,1 @@
+Updated four QUIC tests to build frames with an API that works on both aioquic 1.9.x and 1.10.0, which rewrote ``aioquic.buffer.Buffer`` and removed ``Buffer(capacity=...)`` and ``push_uint_var``.
