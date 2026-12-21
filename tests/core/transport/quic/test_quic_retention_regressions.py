@@ -15,7 +15,7 @@ from unittest.mock import Mock, patch
 import weakref
 
 import pytest
-from aioquic.buffer import Buffer
+from aioquic.buffer import Buffer, encode_uint_var
 from aioquic.quic.configuration import QuicConfiguration
 from aioquic.quic.connection import QuicConnection, QuicReceiveContext
 from aioquic.quic.events import (
@@ -183,7 +183,8 @@ async def test_outbound_opens_wait_for_peer_credit(autojump_clock):
 
 class _FrameBuilder:
     def start_frame(self, *args, **kwargs):
-        return Buffer(capacity=256)
+        # Frame bytes are discarded; Mock accepts the push_* calls on any aioquic.
+        return Mock()
 
 
 @pytest.mark.trio
@@ -203,12 +204,10 @@ async def test_retired_connection_id_leaves_listener_registry():
         raw._write_new_connection_id_frame(cast(QuicPacketBuilder, builder), cid)
         while (event := raw.next_event()) is not None:
             await conn._handle_quic_event(cast(QuicEvent, event))
-        frame = Buffer(capacity=16)
-        frame.push_uint_var(cid.sequence_number)
         raw._handle_retire_connection_id_frame(
             cast(QuicReceiveContext, context),
             QuicFrameType.RETIRE_CONNECTION_ID,
-            Buffer(data=frame.data),
+            Buffer(data=encode_uint_var(cid.sequence_number)),
         )
         while (event := raw.next_event()) is not None:
             await conn._handle_quic_event(cast(QuicEvent, event))
