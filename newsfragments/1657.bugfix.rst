@@ -1,0 +1,1 @@
+Typed the ``stream`` argument of ``chunk_stream`` and ``MerkleDag.add_stream`` as a ``read(size) -> bytes`` protocol instead of ``io.IOBase``, which has no ``read()``. mypy 2.5.0 rejected the old annotation on Python 3.10 and 3.11.
