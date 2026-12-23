@@ -82,7 +82,6 @@ from libp2p.utils.address_validation import (
     has_public_ipv6,
     is_public_ipv6_address,
     is_public_or_dns_address,
-    is_relay_address,
     is_routable_address,
 )
 from libp2p.utils.multiaddr_utils import (
@@ -966,19 +965,6 @@ class Swarm(Service, INetworkService):
                 if non_loopback:
                     allowed_addrs = non_loopback
 
-            # Skip relay (p2p-circuit) addresses: this node has no relay
-            # transport, so these can never be dialed (mirrors go-libp2p,
-            # which only uses relay addresses when a relay client is
-            # configured).  The QUIC transport cannot even derive a peer id
-            # from a ``/p2p-circuit`` address and wastes CPU failing every
-            # attempt.
-            allowed_addrs = [a for a in allowed_addrs if not is_relay_address(a)]
-            if not allowed_addrs:
-                raise SwarmException(
-                    f"All addresses for peer {peer_id} are unusable "
-                    "(relay-only or blocked by connection gate)"
-                )
-
             # Only dial public IPv6 (and DNS6) addresses when the host actually has
             # a non-loopback IPv6 interface. Loopback-only IPv6 (``::1``)
             # does not imply IPv6 routing: on hosts without a public IPv6
@@ -1015,6 +1001,10 @@ class Swarm(Service, INetworkService):
             # QUIC-v1 (0) > WebRTC Direct (1) > TCP (2) > WS (3) > Relay (4)
             def _transport_priority(addr: Multiaddr) -> int:
                 protos = {p.name for p in addr.protocols()}
+                # A relay circuit is a fallback regardless of the transport
+                # protocols used to reach the relay or the inner peer.
+                if "p2p-circuit" in protos:
+                    return 4
                 if "quic-v1" in protos or "quic" in protos:
                     return 0
                 if "webrtc-direct" in protos or "webrtc" in protos:
@@ -1023,8 +1013,6 @@ class Swarm(Service, INetworkService):
                     return 2
                 if "ws" in protos or "wss" in protos:
                     return 3
-                if "p2p-circuit" in protos:
-                    return 4
                 return 5
 
             allowed_addrs.sort(key=_transport_priority)

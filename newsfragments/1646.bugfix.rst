@@ -1,0 +1,1 @@
+Fixed Swarm dialing so registered relay-capable transports can dial circuit addresses, while unsupported relay addresses remain rejected.
