@@ -127,20 +127,20 @@ def get_cid_prefix(cid: CIDInput) -> bytes:
     <version><codec-varint><hash-type><hash-length>
     but not the hash digest.
 
+    CIDv0 blocks also carry a prefix in v1.1.0+ messages: version 0,
+    dag-pb, sha2-256, 32 bytes (``0x00 0x70 0x12 0x20``). Other
+    implementations (e.g. boxo) reject a Block whose prefix is empty.
+
     Args:
         cid: The CID bytes
 
     Returns:
-        CID prefix bytes, or empty bytes if not applicable/invalid.
+        CID prefix bytes, or empty bytes if the CID is invalid.
 
     """
-    # CIDv0 - no prefix needed for v1.0.0.
     try:
         cid_obj = parse_cid(cid)
     except ValueError:
-        return b""
-
-    if cid_obj.version != CID_V1:
         return b""
 
     return cid_obj.prefix().to_bytes()
