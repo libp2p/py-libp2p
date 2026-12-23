@@ -330,3 +330,9 @@ class TestVerifyRecord:
         sig, _ = sign_record(kp1.private_key, key, value)
         _, author2 = sign_record(kp2.private_key, key, value)
         assert not verify_record(sig, author2, key, value)
+
+
+def test_pubkey_validator_non_hex_key_raises_invalid_record_type():
+    validator = PublicKeyValidator()
+    with pytest.raises(InvalidRecordType):
+        validator.validate("/pk/not-valid-hex", b"arbitrary")

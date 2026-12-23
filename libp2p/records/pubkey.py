@@ -37,7 +37,10 @@ class PublicKeyValidator(Validator):
         if ns != "pk":
             raise InvalidRecordType("namespace not 'pk'")
 
-        keyhash = bytes.fromhex(key)
+        try:
+            keyhash = bytes.fromhex(key)
+        except ValueError as exc:
+            raise InvalidRecordType("key did not contain valid hex multihash") from exc
         is_valid = getattr(multihash, "is_valid", None)
         if is_valid is not None:
             if not is_valid(keyhash):
