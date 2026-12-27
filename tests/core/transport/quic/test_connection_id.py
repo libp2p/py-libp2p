@@ -18,7 +18,7 @@ from typing import Any
 from unittest.mock import Mock
 
 import pytest
-from aioquic.buffer import Buffer
+from aioquic.buffer import Buffer, encode_uint_var
 
 # Import aioquic components for low-level testing
 from aioquic.quic.configuration import QuicConfiguration
@@ -301,11 +301,7 @@ class TestConnectionIdRetirement:
         quic_conn._host_cids.append(test_cid)
 
         # Create a retirement frame buffer
-        from aioquic.buffer import Buffer
-
-        buf = Buffer(capacity=16)
-        buf.push_uint_var(5)  # sequence number to retire
-        buf.seek(0)
+        buf = Buffer(data=encode_uint_var(5))  # sequence number to retire
 
         # Process retirement (this should generate an event)
         try:
@@ -375,11 +371,6 @@ class TestConnectionIdErrorConditions:
         """Test retiring an unknown connection ID."""
         config = QuicConfiguration(is_client=True)
         quic_conn = QuicConnection(configuration=config)
-
-        # Try to create a buffer to retire unknown sequence number
-        buf = Buffer(capacity=16)
-        buf.push_uint_var(999)  # Unknown sequence number
-        buf.seek(0)
 
         # This should raise an error when processed
         # (Testing the error condition, not the full processing)
