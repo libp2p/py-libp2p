@@ -7,12 +7,18 @@ large files.
 """
 
 from collections.abc import Callable, Iterator
-import io
 from pathlib import Path
+from typing import Protocol
 
 # Default chunk size: 256 KiB — matches Kubo's default chunker (size-262144).
 # Raw leaves are stored directly without dag-pb wrapping, so no overhead needed.
 DEFAULT_CHUNK_SIZE = 256 * 1024
+
+
+class ReadableStream(Protocol):
+    """Anything with ``read(size) -> bytes``: open() handles, BytesIO, GzipFile."""
+
+    def read(self, size: int = -1, /) -> bytes: ...
 
 
 def chunk_bytes(data: bytes, chunk_size: int = DEFAULT_CHUNK_SIZE) -> list[bytes]:
@@ -85,18 +91,18 @@ def chunk_file(file_path: str, chunk_size: int = DEFAULT_CHUNK_SIZE) -> Iterator
 
 
 def chunk_stream(
-    stream: io.IOBase, chunk_size: int = DEFAULT_CHUNK_SIZE
+    stream: ReadableStream, chunk_size: int = DEFAULT_CHUNK_SIZE
 ) -> Iterator[bytes]:
     """
-    Stream chunks from any readable io.IOBase object.
+    Stream chunks from any readable binary stream.
 
     Memory efficient — reads one chunk at a time without loading the
     entire content into memory. Works with any Python stream:
     open() file handles, BytesIO, GzipFile, BZ2File, network sockets,
-    or any object that implements io.IOBase.read().
+    or any object with a ``read(size) -> bytes`` method.
 
     Args:
-        stream: Any readable io.IOBase (open(), BytesIO, GzipFile, etc.)
+        stream: Any readable binary stream (open(), BytesIO, GzipFile, etc.)
         chunk_size: Size of each chunk in bytes
 
     Yields:
