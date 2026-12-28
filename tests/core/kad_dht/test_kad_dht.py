@@ -23,11 +23,12 @@ import trio
 import varint
 
 from libp2p.crypto.rsa import create_new_key_pair
-from libp2p.kad_dht.common import ALPHA, MAX_LOOKUP_QUERIES, PROTOCOL_ID
+from libp2p.kad_dht.common import ALPHA, PROTOCOL_ID
 from libp2p.kad_dht.kad_dht import (
     DHTMode,
     KadDHT,
 )
+from libp2p.kad_dht.lookup import MAX_PEER_LOOKUP_ROUNDS
 from libp2p.kad_dht.pb.kademlia_pb2 import Message
 from libp2p.kad_dht.provider_store import ProviderStore
 from libp2p.peer.envelope import Envelope, seal_record
@@ -907,6 +908,9 @@ class _Routing:
     ) -> list[ID]:
         return [_peer_id(i) for i in range(1, 11)]
 
+    def closest_known_peers(self, target_key: bytes, count: int = 20) -> list[ID]:
+        return [_peer_id(i) for i in range(1, 11)]
+
 
 class _EndlessValueStore:
     """Returns no record but a batch of fresh closer peers on every query."""
@@ -940,8 +944,9 @@ async def test_get_value_lookup_stops_at_query_cap() -> None:
         result = await dht.get_value("/test/key")
 
     assert result is None
-    # A little slack for the ALPHA queries already in flight at the cap.
-    assert store.calls <= MAX_LOOKUP_QUERIES + ALPHA
+    # get_value runs on the lookup engine (#1384): at most ALPHA queries in
+    # each of MAX_PEER_LOOKUP_ROUNDS rounds, however many peers are named.
+    assert store.calls <= MAX_PEER_LOOKUP_ROUNDS * ALPHA
 
 
 @pytest.mark.trio
@@ -963,15 +968,15 @@ async def test_provider_lookup_stops_at_query_cap() -> None:
         providers = await store.find_providers(b"\x12\x20" + b"k" * 32, count=20)
 
     assert providers == []
-    assert calls <= MAX_LOOKUP_QUERIES + ALPHA
+    assert calls <= MAX_PEER_LOOKUP_ROUNDS * ALPHA
 
 
 @pytest.mark.trio
 async def test_get_value_stops_at_deadline(monkeypatch) -> None:
     """The lookup also terminates on wall-clock time, not just query count."""
-    import libp2p.kad_dht.kad_dht as kad_module
+    import libp2p.kad_dht.lookup as lookup_module
 
-    monkeypatch.setattr(kad_module, "MAX_LOOKUP_DURATION", 0.05)
+    monkeypatch.setattr(lookup_module, "LOOKUP_DEADLINE", 0.05)
 
     class SlowStore(_EndlessValueStore):
         async def _get_from_peer(
