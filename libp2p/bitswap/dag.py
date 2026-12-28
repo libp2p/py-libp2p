@@ -9,7 +9,6 @@ multi-block resolution.
 
 from collections.abc import Awaitable, Callable
 import inspect
-import io
 import json
 import logging
 import os
@@ -24,6 +23,7 @@ from .block_service import BlockService
 from .block_store import BlockStore
 from .chunker import (
     DEFAULT_CHUNK_SIZE,
+    ReadableStream,
     chunk_bytes,
     chunk_file,
     chunk_stream,
@@ -506,19 +506,19 @@ class MerkleDag:
 
     async def add_stream(
         self,
-        stream: io.IOBase,
+        stream: ReadableStream,
         chunk_size: int | None = None,
         progress_callback: ProgressCallback | None = None,
     ) -> bytes:
         """
-        Add data from any io.IOBase stream to the DAG.
+        Add data from any readable binary stream to the DAG.
 
         More flexible than add_file() (accepts any stream, not just file paths)
         and more memory efficient than add_bytes() (reads one chunk at a time,
         so total memory usage is O(chunk_size) regardless of file size).
 
         Args:
-            stream: Any readable io.IOBase — open() handles, BytesIO,
+            stream: Any readable binary stream — open() handles, BytesIO,
                     GzipFile, BZ2File, network streams, pipes, etc.
             chunk_size: Optional chunk size in bytes (auto-selected if None)
             progress_callback: Optional callback(current, total, status).
