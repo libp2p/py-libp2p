@@ -1,0 +1,1 @@
+Send the CID prefix for CIDv0 blocks in Bitswap 1.1.0+ Block messages instead of an empty prefix, which other implementations such as boxo reject.
