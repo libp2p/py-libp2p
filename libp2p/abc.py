@@ -150,26 +150,35 @@ class AbstractSecureConn(ABC):
     @abstractmethod
     def get_remote_public_key(self) -> PublicKey:
         """
-        Retrieve the remote public key authenticated by the security handshake.
+        Retrieve the remote public key established by the security handshake.
 
         Which key this is depends on the security transport:
 
         - **Noise** (``/noise``, Noise XX): the remote peer's *Noise static*
           public key, taken from the completed handshake state. It is an
           :class:`~libp2p.crypto.x25519.X25519PublicKey`, and ``to_bytes()``
-          returns the stable raw 32-byte X25519 encoding. The handshake has
+          returns the stable raw 32-byte X25519 encoding (not the
+          protobuf-wrapped ``serialize()`` form). The handshake has
           already verified that the remote libp2p identity key signed this
           static key. Applications may bind other credentials to this exact
           key. Changing what Noise returns here is a semver-visible, breaking
           API change.
-        - **Other security transports** (TLS, SECIO, plaintext): the remote
-          peer's libp2p *identity* public key, the key that
-          :meth:`get_remote_peer` is derived from.
+        - **TLS** (``/tls/1.0.0``): when the remote certificate carries the
+          libp2p extension, the remote peer's libp2p *identity* public key
+          from that extension, the key that :meth:`get_remote_peer` is
+          derived from. AutoTLS is an exception: if the certificate has no
+          libp2p extension, or an inbound connection with ``enable_autotls``
+          has no peer certificate, the key comes from the primitive key
+          exchange instead, and on the ACME broker bootstrap path it is a
+          freshly generated placeholder key. Do not bind credentials to the
+          key on those connections.
+        - **SECIO, plaintext**: the remote peer's libp2p *identity* public
+          key, the key that :meth:`get_remote_peer` is derived from.
 
         To get the remote identity on any transport, use
         :meth:`get_remote_peer`.
 
-        :return: The authenticated remote public key, as described above.
+        :return: The remote public key, as described above.
         """
 
 
